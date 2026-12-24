@@ -402,6 +402,6 @@ pub fn writeParquet(allocator: Allocator, writer: *std.Io.Writer, records: []con
 
     try commons.io.parquet.writeTable(allocator, writer, &cols, .{
         .codec = .snappy,
-        .created_by = "zbiokit 0.1.0",
+        .created_by = "zbiokit 0.2.0",
     });
 }

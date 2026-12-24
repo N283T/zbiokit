@@ -8,7 +8,7 @@ authors:
     given-names: "Tsubasa"
     orcid: "https://orcid.org/0009-0003-2202-8741"
     affiliation: "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University"
-version: "0.1.0"
+version: "0.2.0"
 date-released: "2026-12-24"
 license: MIT
 repository-code: "https://github.com/N283T/zbiokit"
