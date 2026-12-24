@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 """Wave 5 verification & benchmark suite for zbiokit:
 1. VIA-align (`--method via`) & LoL-align (`--method lol`) on 1mbo/1ash, 5l33/1oh0/1ar0,
@@ -17,7 +18,7 @@ import time
 from pathlib import Path
 
 ZB = Path(__file__).resolve().parent.parent / "zig-out" / "bin" / "zbiokit"
-PDB_ROOT = Path("/Users/n283t/datasets/data/pdb/structures/divided/mmCIF")
+PDB_ROOT = Path(os.environ.get("PDB_MMCIF_ROOT", "./pdb/mmCIF"))
 
 
 def cif_path(pdb_id: str) -> Path:

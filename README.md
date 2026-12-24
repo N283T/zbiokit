@@ -76,7 +76,7 @@ uv run --with numpy --with biopython scripts/compare_zdssp_zcontact.py
 
 ### 3. DSSP & Format Round-Trip (`.cif.gz` -> `.bcif` -> `dssp` vs `pydssp` Q3)
 
-Structures read from `/Users/n283t/datasets/data/pdb/structures/divided/mmCIF/`:
+Structures read from `$PDB_MMCIF_ROOT`:
 
 | Structure | Residues | `H%` / `E%` / `C%` | H-bonds | `.cif.gz` vs `.bcif` Exact | Q3 vs `pydssp` |
 | --- | ---: | ---: | ---: | :---: | ---: |
@@ -97,7 +97,7 @@ Structures read from `/Users/n283t/datasets/data/pdb/structures/divided/mmCIF/`:
 
 ## Single-Parse `zbiokit qc` Benchmark (Parquet Output)
 
-30 real `.cif.gz` entries from `/Users/n283t/datasets/data/pdb/structures/divided/mmCIF/cr/`, single-parse evaluation (DSSP + Ramachandran + cis-peptides + clashscore + `zsasa` SASA/BSA + interface H-bonds/salt-bridges) written to Snappy-compressed Apache Parquet (`30 rows × 23 cols`, verified readable by `pyarrow`):
+30 real `.cif.gz` entries from `$PDB_MMCIF_ROOT/cr/`, single-parse evaluation (DSSP + Ramachandran + cis-peptides + clashscore + `zsasa` SASA/BSA + interface H-bonds/salt-bridges) written to Snappy-compressed Apache Parquet (`30 rows × 23 cols`, verified readable by `pyarrow`):
 
 | Threads | Wall Time | Throughput | Speedup |
 | ---: | ---: | ---: | ---: |

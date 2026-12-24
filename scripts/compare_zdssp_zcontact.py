@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 """Compare zbiokit directly against sibling reference implementations / oracles:
 1. DSSP state agreement vs pydssp (when available) + self-consistency across .cif.gz/.pdb/.bcif
@@ -18,7 +19,7 @@ from Bio.PDB import MMCIFParser, PDBParser
 
 ROOT = Path(__file__).resolve().parent.parent
 ZBIOKIT = ROOT / "zig-out" / "bin" / "zbiokit"
-MIRROR = Path("/Users/n283t/datasets/data/pdb/structures/divided/mmCIF")
+MIRROR = Path(os.environ.get("PDB_MMCIF_ROOT", "./pdb/mmCIF"))
 PDB_LIST = [
     MIRROR / "cr" / "1crn.cif.gz",
     MIRROR / "ub" / "1ubq.cif.gz",
