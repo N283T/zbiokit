@@ -71,6 +71,32 @@ the `-Dpropka=true` build flag.
   from Chen VB et al., *Acta Crystallogr D* 66(1):12–21 (2010). Zero GPL code or raw
   external rotamer density tables copied.
 
+### US-align / MM-align Multi-Chain & Nucleic-Acid Alignment (`src/usalign.zig`)
+- **Published methods**:
+  - Zhang C, Shine M, Pyle AM, Zhang Y. *US-align: universal structure alignments of proteins,
+    nucleic acids, and macromolecular complexes.* Nature Methods 19(9):1109–1115 (2022).
+  - Mukherjee S & Zhang Y. *MM-align: a quick algorithm for aligning multiple-chain
+    protein complex structures using iterative dynamic programming.*
+    Nucleic Acids Research 37(8):e83 (2009).
+- **Clean-room status**: Pure-Zig implementation using Horn quaternion superposition,
+  Kuhn-Munkres (Hungarian) assignment (with greedy fallback above 64 chains), and
+  Zhang et al. (2022) protein and nucleic-acid `d0(L)` formulas.
+- **Formal verification**: `proofs/UsAlignIpsaeBounds.lean` (pure Lean 4, zero Mathlib,
+  zero `sorry`, zero custom axioms).
+
+### Standalone `ipSAE` / `ipSAE2` Confidence Scorer (`src/ipsae.zig`)
+- **Reference implementations**: `DunbrackLab/IPSAE` (v4, Jan 2026, **MIT License**) and
+  `DunbrackLab/IPSAE2` (**MIT License**).
+- **Published methods**:
+  - Dunbrack RL Jr. *What's wrong with AlphaFold's ipTM score and how to fix it* (2025) &
+    *Rēs ipSAE adhūc loquuntur* (2026), *bioRxiv*.
+  - Bryant P, Pozatti G, Elofsson A. *Improved prediction of protein-protein interactions
+    using AlphaFold2.* Nature Communications 13:1265 (2022) (`pDockQ`).
+  - Zhu W, Shenoy A, Kundrotas P, Elofsson A. *Evaluation of AlphaFold-Multimer prediction
+    on multi-chain protein complexes.* Bioinformatics 39(7):btad424 (2023) (`pDockQ2`).
+  - Kim A-R et al. *Enhanced protein-protein interaction discovery via AlphaFold-Multimer.*
+    bioRxiv 10.1101/2024.02.19.580970 (2024) (`LIS`).
+
 ## Sibling Library Dependencies
 - `zbiokit-commons`, `zsasa`, `zhyd`, `zpocket`, `zfixer`, `zchem`: MIT-licensed companion libraries.
 - `zpropka` (optional, `-Dpropka=true`, **off by default**): LGPL-2.1 boundary isolating PROPKA 3.5.1.
