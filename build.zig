@@ -54,6 +54,12 @@ pub fn build(b: *std.Build) void {
     });
     const zchem_mod = zchem_dep.module("zchem");
 
+    const zsurf_dep = b.dependency("zsurf", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zsurf_mod = zsurf_dep.module("zsurf");
+
     const lib_mod = b.addModule("zbiokit", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -65,6 +71,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zpocket", .module = zpocket_mod },
             .{ .name = "zfixer", .module = zfixer_mod },
             .{ .name = "zchem", .module = zchem_mod },
+            .{ .name = "zsurf", .module = zsurf_mod },
             .{ .name = "zbiokit_options", .module = options_mod },
         },
     });
@@ -88,6 +95,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "zpocket", .module = zpocket_mod },
                 .{ .name = "zfixer", .module = zfixer_mod },
                 .{ .name = "zchem", .module = zchem_mod },
+                .{ .name = "zsurf", .module = zsurf_mod },
                 .{ .name = "zbiokit_options", .module = options_mod },
             },
         }),
