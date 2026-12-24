@@ -1,0 +1,113 @@
+# zbiokit
+
+Unified downstream biomolecular structural analysis, quality-control, and structure-preparation CLI + fine-grained Zig 0.17.1 library.
+
+`zbiokit` ties together the 3-tier ZBioKit stack without temporary files:
+- **Foundation (`zbiokit-commons`)**: single-pass SIMD mmCIF / BinaryCIF / PDB parsing with transparent `.gz` / `.zst` / `.lz4` decompression, Lean 4-verified uniform spatial grid (`spatial.Grid`), LPT multi-threaded scheduling, Apache Parquet writer, and biological assembly preparation (`prep`).
+- **Core single-parse modules** (operating directly on `zbiokit.structure.Structure`): `dssp`, `align` (`align_mod`), `geom`, `contact`, `interface`, and `qc`.
+- **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zhyd`, `zpocket`, `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
+
+## Build
+
+Requires Zig 0.17.1 and sibling checkouts under `..` (`zbiokit-commons`, `zsasa`, `zhyd`, `zpocket`, `zfixer`, `zchem`, plus `zpropka` when `-Dpropka=true`).
+
+```bash
+zig fmt --check src/ build.zig
+zig build test --summary all
+zig build -Dtarget=x86_64-linux-gnu
+zig build -Doptimize=ReleaseFast
+```
+
+Optional LGPL-2.1 PROPKA 3.5.1 support:
+
+```bash
+zig build -Dpropka=true -Doptimize=ReleaseFast
+```
+
+## CLI Subcommands
+
+| Subcommand | Description |
+| --- | --- |
+| `zbiokit dssp` | 8-state DSSP (`H,G,I,E,B,T,S,C`) + PPII (`P`) & Kabsch-Sander H-bond energies (`--batch`, `--json`) |
+| `zbiokit align` | Kabsch Cα/backbone/all-atom RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, and DockQ v2 for dimers |
+| `zbiokit geom` | φ/ψ/ω, χ1–χ4, Ramachandran favored/allowed/outlier (general, Gly, Pro, pre-Pro), cis-peptides, Engh-Huber bond/angle z-scores, Cα chirality (`--chain`, `--res-start`, `--res-end`, `--batch`, `--json`) |
+| `zbiokit contact` | Spatial-grid atom/residue contacts, H-bonds, salt bridges, π-stacking, hydrophobic contacts, metal coordination, and MolProbity-style clashscore (`overlap >= 0.4 Å`) |
+| `zbiokit interface` | Total SASA & inter-chain BSA (via `zsasa`), interface residues/contacts, and inter-chain interactions |
+| `zbiokit qc` | Single-parse LPT multi-threaded batch QC hub emitting `jsonl`, `csv`, or Snappy-compressed Apache `parquet` (with optional `--ref` alignment & DockQ v2 metrics) |
+| `zbiokit prep` | Biological assembly expansion & cleaning (delegates to `zbiokit_commons.prep`) |
+| `zbiokit bcif` | BinaryCIF 0.3.x `encode`/`decode` (delegates to `zbiokit_commons.io.bcif`) |
+| `zbiokit sasa` / `hyd` / `pocket` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zhyd`, `zpocket`, `zfixer`, and `zpropka` |
+
+## Oracle Verification (Apple M5 Ultra, Zig 0.17.1 ReleaseFast)
+
+Reproduce:
+
+```bash
+uv run --with numpy --with biopython --with pyarrow scripts/verify_zbiokit_oracle.py
+uv run --with numpy --with biopython scripts/compare_zdssp_zcontact.py
+```
+
+### 1. Geometry (`geom` vs BioPython / NumPy IUPAC Dihedral Oracle)
+
+| Structure | Backbone Dihedrals (`n_bb`) | Max Backbone Error | Sidechain χ1–χ4 (`n_chi`) | Max χ Error | Altloc Diffs* | Rama Favored | Cis Peptides |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1BC8.pdb` | 276 | `0.000129°` | 204 | `0.000132°` | 0 | 86.8% | 1 |
+| `1HVY_D16_protein.pdb` | 3,420 | `0.000545°` | 2,248 | `0.000463°` | 0 | 91.1% | 0 |
+| `1QJG.pdb` | 0 | `0.000000°` | 6 | `0.000218°` | 0 | — | 0 |
+| `2GFB.pdb` | 10,344 | `0.000827°` | 5,688 | `0.000980°` | 0 | 88.9% | 40 |
+| `2N2U.pdb` | 198 | `0.000088°` | 149 | `0.000082°` | 0 | 95.4% | 0 |
+| `4GYT.pdb` | 1,008 | `0.000278°` | 645 | `0.000309°` | 9 | 96.6% | 0 |
+| `1ilh.cif` | 804 | `0.000184°` | 508 | `0.000172°` | 0 | 84.6% | 0 |
+
+*\*`altloc` policy: `zbiokit` keeps the first-seen conformer per atom name (matching `mkdssp`/`zdssp`), whereas BioPython selects the highest-occupancy conformer.*
+
+### 2. Alignment & DockQ v2 (`align` vs NumPy Kabsch / lDDT / DockQ Oracle)
+
+| Target | Metric | `zbiokit` | Oracle | Abs Diff |
+| --- | --- | ---: | ---: | ---: |
+| `1BC8.pdb` (perturbed monomer) | `ca_rmsd` | `0.735875 Å` | `0.735875 Å` | `1.14e-07` |
+| `1BC8.pdb` (perturbed monomer) | `lddt_ca` | `0.874575` | `0.874575` | `1.70e-07` |
+| `1HVY_D16` (perturbed chain B) | `fnat` | `0.807947` | `0.807947` | `1.99e-08` |
+| `1HVY_D16` (perturbed chain B) | `irmsd` | `1.107952 Å` | `1.107952 Å` | `1.63e-07` |
+| `1HVY_D16` (perturbed chain B) | `lrmsd` | `3.736813 Å` | `3.736813 Å` | `7.76e-08` |
+| `1HVY_D16` (perturbed chain B) | `dockq` | `0.764329` | `0.764329` | `3.09e-07` |
+
+### 3. DSSP & Format Round-Trip (`.cif.gz` -> `.bcif` -> `dssp` vs `pydssp` Q3)
+
+Structures read from `/Users/n283t/datasets/data/pdb/structures/divided/mmCIF/`:
+
+| Structure | Residues | `H%` / `E%` / `C%` | H-bonds | `.cif.gz` vs `.bcif` Exact | Q3 vs `pydssp` |
+| --- | ---: | ---: | ---: | :---: | ---: |
+| `1crn.cif.gz` | 46 | `47.8 / 8.7 / 43.5` | 28 | Yes | `91.30%` |
+| `1ubq.cif.gz` | 76 | `23.7 / 34.2 / 42.1` | 56 | Yes | `100.00%` |
+| `5l33.cif.gz` | 106 | `33.0 / 45.3 / 21.7` | 88 | Yes | `97.17%` |
+| `1hvy.cif.gz` | 1,148 | `33.1 / 23.0 / 43.9` | 822 | Yes | `96.95%` |
+| `1ilh.cif.gz` | 270 | `55.6 / 7.8 / 36.7` | 195 | Yes | `100.00%` |
+| `1bc8.cif.gz` | 93 | `43.0 / 12.9 / 44.1` | 65 | Yes | `100.00%` |
+
+### 4. Contacts & Interfaces (vs NumPy Exact Brute Force)
+
+- Exact heavy-atom inter-residue `4.5 Å` contact count: `1BC8.pdb` `5932 == 5932` (`diff=0`), `2N2U.pdb` `2644 == 2644` (`diff=0`).
+- Interface summary (`zsasa` BSA + interactions + clashscore):
+  - `1HVY_D16_protein.pdb`: 4 chains, SASA `46,444.6 Å²`, BSA `8,249.5 Å²`, H-bonds `72`, salt bridges `7`, π-stacking `4`, clashscore `8.95`
+  - `1ilh.cif`: 1 chain, SASA `14,080.2 Å²`, BSA `0.0 Å²`, clashscore `18.86`
+  - `1BC8.pdb`: 3 chains, SASA `8,364.7 Å²`, BSA `2,569.1 Å²`, H-bonds `53`, clashscore `6.69`
+
+## Single-Parse `zbiokit qc` Benchmark (Parquet Output)
+
+30 real `.cif.gz` entries from `/Users/n283t/datasets/data/pdb/structures/divided/mmCIF/cr/`, single-parse evaluation (DSSP + Ramachandran + cis-peptides + clashscore + `zsasa` SASA/BSA + interface H-bonds/salt-bridges) written to Snappy-compressed Apache Parquet (`30 rows × 23 cols`, verified readable by `pyarrow`):
+
+| Threads | Wall Time | Throughput | Speedup |
+| ---: | ---: | ---: | ---: |
+| 1 | `462.6 ms` | `64.8 struct/s` | `1.00×` |
+| 4 | `119.2 ms` | `251.6 struct/s` | `3.88×` |
+| 8 | `78.1 ms` | `384.2 struct/s` | `5.92×` |
+
+## Caveats & Limitations
+
+- **Ramachandran classification**: uses analytic class-specific bounding boxes (general, Gly, Pro, pre-Pro) approximating Top8000 contours; full 2°×2° empirical density tables are not yet embedded, so borderline residues report lower `favored%` than MolProbity/phenix.
+- **DSSP parity**: verified directly against `pydssp` Q3 (`91.3–100.0%`; `1crn` differs on 4 `G` 3/10-helix residues), while direct `mkdssp`/`zdssp` 8-state verification is recommended before treating rare `T`/`S`/`P` edge cases as bit-exact.
+- **H-bond & clashscore proxy**: `contact` uses heavy-atom donor/acceptor distance (`<= 3.5 Å`) and Bondi/MolProbity heavy-atom vdW overlaps (`>= 0.4 Å`) rather than explicit-hydrogen geometry.
+- **Altloc policy**: `Structure` keeps the first-seen conformer per atom name rather than selecting highest occupancy.
+- **DockQ v2**: evaluates the first two polymer chains (receptor = longer chain, ligand = shorter chain) without multi-chain Hungarian permutation matching.
+- **PROPKA license boundary**: `zbiokit pka` is gated behind `-Dpropka=true` (off by default) to isolate `zpropka`'s LGPL-2.1 license.

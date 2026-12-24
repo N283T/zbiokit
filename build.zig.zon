@@ -1,0 +1,36 @@
+.{
+    .name = .zbiokit,
+    .version = "0.1.0",
+    .fingerprint = 0xc0fa4d29e874b668,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zbiokit_commons = .{
+            .path = "../zbiokit-commons",
+        },
+        .zsasa = .{
+            .path = "../zsasa",
+        },
+        .zhyd = .{
+            .path = "../zhyd",
+        },
+        .zpocket = .{
+            .path = "../zpocket",
+        },
+        .zfixer = .{
+            .path = "../zfixer",
+        },
+        .zchem = .{
+            .path = "../zchem",
+        },
+        .zpropka = .{
+            .path = "../zpropka",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

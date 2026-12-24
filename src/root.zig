@@ -1,0 +1,50 @@
+//! zbiokit — Unified downstream structural analysis & preparation library and CLI.
+//!
+//! Fine-grained modules (all operating directly on the single-parse `Structure`):
+//! - `structure`: Single-parse residue-indexed SoA reader for PDB/mmCIF/BinaryCIF (+ gz/zst/lz4)
+//! - `dssp`: 8-state DSSP + PPII secondary structure and Kabsch-Sander H-bond energies
+//! - `align`: Kabsch RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, DockQ v2
+//! - `geom`: φ/ψ/ω, χ1–χ4, Ramachandran, cis-peptides, Engh-Huber bond/angle z-scores, Cα chirality
+//! - `contact`: Spatial-grid atom/residue contacts, H-bonds, salt bridges, π-stacking, hydrophobic, metal, clashscore
+//! - `interface`: BSA (via `zsasa`) and inter-chain interaction summary
+//! - `qc`: Single-parse LPT multi-threaded batch QC hub (JSONL/CSV/Parquet)
+//! - `prep`: Delegated biological assembly / cleaning pipeline (`zbiokit_commons.prep`)
+//! - `bcif`: Delegated BinaryCIF 0.3.x codec (`zbiokit_commons.io.bcif`)
+//!
+//! Single-source-of-truth library re-exports:
+//! - `sasa` (`zsasa`), `hyd` (`zhyd`), `pocket` (`zpocket`), `fixer` (`zfixer`), `chem` (`zchem`),
+//!   and optional `propka` (`zpropka`, when built with `-Dpropka=true`).
+
+const build_options = @import("zbiokit_options");
+const commons = @import("zbiokit_commons");
+
+pub const version = build_options.version;
+pub const has_propka = build_options.propka;
+
+pub const structure = @import("structure.zig");
+pub const dssp = @import("dssp.zig");
+pub const align_mod = @import("align.zig");
+pub const geom = @import("geom.zig");
+pub const contact = @import("contact.zig");
+pub const interface = @import("interface.zig");
+pub const qc = @import("qc.zig");
+
+pub const prep = commons.prep;
+pub const bcif = commons.io.bcif;
+
+pub const sasa = @import("zsasa");
+pub const hyd = @import("zhyd");
+pub const pocket = @import("zpocket");
+pub const fixer = @import("zfixer");
+pub const chem = @import("zchem");
+pub const propka = if (build_options.propka) @import("zpropka") else struct {};
+
+test {
+    _ = structure;
+    _ = dssp;
+    _ = align_mod;
+    _ = geom;
+    _ = contact;
+    _ = interface;
+    _ = qc;
+}

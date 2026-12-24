@@ -1,0 +1,1031 @@
+//! Unified `zbiokit` CLI — single-parse structural analysis, QC, and preparation suite.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const zbiokit = @import("zbiokit");
+const commons = @import("zbiokit_commons");
+const zsasa = @import("zsasa");
+const zhyd = @import("zhyd");
+const zpocket = @import("zpocket");
+const zfixer = @import("zfixer");
+const build_options = @import("zbiokit_options");
+
+const usage =
+    \\zbiokit {s} — Unified downstream structural biology CLI
+    \\
+    \\Usage:
+    \\  zbiokit <subcommand> [options]
+    \\
+    \\Core Single-Parse Subcommands:
+    \\  dssp       --input <file|dir> [--batch] [--json]
+    \\  align      --ref <file> --model <file> [--all-atom] [--json]
+    \\  geom       --input <file|dir> [--chain C] [--res-start N] [--res-end M] [--batch] [--summary] [--json]
+    \\  contact    --input <file> [--mode atom|residue|interactions|clash] [--cutoff 4.5] [--scope inter_residue|inter_chain|all] [--json]
+    \\  interface  --input <file> [--points 100] [--probe 1.4] [--json]
+    \\  qc         --input <file|dir> [--ref <file>] [--out <file>] [--format jsonl|csv|parquet] [--threads N] [--points 100]
+    \\
+    \\Delegated Commons Subcommands:
+    \\  prep       --input <in.cif[.gz]> --out <out.cif[.gz]> [--assembly first|canonical|asym|<id>]
+    \\  bcif       encode --input <in.cif> --out <out.bcif> | decode --input <in.bcif> --out <out.cif>
+    \\
+    \\Library-Linked Single-Source-of-Truth Subcommands:
+    \\  sasa       --input <file> [--points 100] [--probe 1.4] [--json]
+    \\  hyd        --input <file> --out <file> [--ph 7.0] [--no-opt]
+    \\  pocket     --input <file> [--top 10] [--json]
+    \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
+    \\  pka        --input <file> [--json]   (requires -Dpropka=true)
+    \\
+;
+
+fn printUsage(w: *std.Io.Writer) !void {
+    try w.print(usage, .{build_options.version});
+    try w.flush();
+}
+
+fn isStructureFile(name: []const u8) bool {
+    const base = commons.io.compress.stripExtension(name);
+    return std.ascii.endsWithIgnoreCase(base, ".pdb") or
+        std.ascii.endsWithIgnoreCase(base, ".ent") or
+        std.ascii.endsWithIgnoreCase(base, ".cif") or
+        std.ascii.endsWithIgnoreCase(base, ".mmcif") or
+        std.ascii.endsWithIgnoreCase(base, ".bcif");
+}
+
+fn collectInputs(allocator: Allocator, io: std.Io, input: []const u8) ![][]const u8 {
+    const st = std.Io.Dir.cwd().statFile(io, input, .{}) catch {
+        var one = try allocator.alloc([]const u8, 1);
+        one[0] = try allocator.dupe(u8, input);
+        return one;
+    };
+    if (st.kind != .directory) {
+        var one = try allocator.alloc([]const u8, 1);
+        one[0] = try allocator.dupe(u8, input);
+        return one;
+    }
+
+    var dir = try std.Io.Dir.cwd().openDir(io, input, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |p| allocator.free(p);
+        list.deinit(allocator);
+    }
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!isStructureFile(entry.name)) continue;
+        const full = try std.fs.path.join(allocator, &.{ input, entry.name });
+        if (entry.kind == .sym_link) {
+            const est = std.Io.Dir.cwd().statFile(io, full, .{}) catch {
+                allocator.free(full);
+                continue;
+            };
+            if (est.kind != .file) {
+                allocator.free(full);
+                continue;
+            }
+        }
+        try list.append(allocator, full);
+    }
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return list.toOwnedSlice(allocator);
+}
+
+fn freeInputs(allocator: Allocator, paths: [][]const u8) void {
+    for (paths) |p| allocator.free(p);
+    allocator.free(paths);
+}
+
+fn argVal(args: []const []const u8, i: *usize) ![]const u8 {
+    if (i.* + 1 >= args.len) return error.MissingArgValue;
+    i.* += 1;
+    return args[i.*];
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var stdout_buf: [64 * 1024]u8 = undefined;
+    var stdout_fw = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
+    const out = &stdout_fw.interface;
+    defer out.flush() catch {};
+
+    var stderr_buf: [8 * 1024]u8 = undefined;
+    var stderr_fw = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
+    const errw = &stderr_fw.interface;
+    defer errw.flush() catch {};
+
+    if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
+        try printUsage(out);
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "-V")) {
+        try out.print("zbiokit {s} (propka={s})\n", .{ build_options.version, if (build_options.propka) "on" else "off" });
+        return;
+    }
+
+    const cmd = args[1];
+    const sub = args[2..];
+
+    if (std.mem.eql(u8, cmd, "dssp")) {
+        try cmdDssp(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "align")) {
+        try cmdAlign(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "geom")) {
+        try cmdGeom(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "contact")) {
+        try cmdContact(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "interface")) {
+        try cmdInterface(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "qc")) {
+        try cmdQc(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "prep")) {
+        try cmdPrep(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "bcif")) {
+        try cmdBcif(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "sasa")) {
+        try cmdSasa(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "hyd")) {
+        try cmdHyd(allocator, sub, out);
+    } else if (std.mem.eql(u8, cmd, "pocket")) {
+        try cmdPocket(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "fixer")) {
+        try cmdFixer(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "pka")) {
+        try cmdPka(allocator, io, sub, out, errw);
+    } else {
+        try errw.print("Unknown subcommand: {s}\n", .{cmd});
+        try printUsage(errw);
+        return error.UnknownSubcommand;
+    }
+}
+
+fn cmdDssp(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var json = false;
+    var batch = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, args[i], "--batch")) {
+            batch = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    const paths = try collectInputs(allocator, io, in_path);
+    defer freeInputs(allocator, paths);
+
+    for (paths) |p| {
+        var s = try zbiokit.structure.parseFile(allocator, io, p, .{});
+        defer s.deinit();
+        var d = try zbiokit.dssp.calculate(allocator, &s, .{});
+        defer d.deinit();
+        const ss_str = try d.stateStringC(allocator);
+        defer allocator.free(ss_str);
+
+        if (json) {
+            try out.print("{{\"file\":\"{s}\",\"residues\":{d},\"hbonds\":{d},\"chain_breaks\":{d},\"helix_pct\":{d:.2},\"sheet_pct\":{d:.2},\"coil_pct\":{d:.2},\"dssp\":\"{s}\"}}\n", .{
+                std.fs.path.basename(p),
+                d.stats.total_residues,
+                d.stats.hbond_count,
+                d.stats.chain_breaks,
+                d.stats.helixFraction() * 100.0,
+                d.stats.sheetFraction() * 100.0,
+                d.stats.coilFraction() * 100.0,
+                ss_str,
+            });
+        } else if (batch or paths.len > 1) {
+            try out.print("{s}\tres={d}\tH={d:.1}%\tE={d:.1}%\tC={d:.1}%\thbonds={d}\n", .{
+                std.fs.path.basename(p),
+                d.stats.total_residues,
+                d.stats.helixFraction() * 100.0,
+                d.stats.sheetFraction() * 100.0,
+                d.stats.coilFraction() * 100.0,
+                d.stats.hbond_count,
+            });
+        } else {
+            try out.print("file: {s}\nresidues: {d} (chain_breaks={d}, hbonds={d})\n", .{
+                std.fs.path.basename(p),
+                d.stats.total_residues,
+                d.stats.chain_breaks,
+                d.stats.hbond_count,
+            });
+            try out.print("H={d} G={d} I={d} E={d} B={d} T={d} S={d} P={d} C={d}\n", .{
+                d.stats.getCount(.alpha_helix),
+                d.stats.getCount(.helix_3),
+                d.stats.getCount(.helix_5),
+                d.stats.getCount(.strand),
+                d.stats.getCount(.beta_bridge),
+                d.stats.getCount(.turn),
+                d.stats.getCount(.bend),
+                d.stats.getCount(.helix_pp2),
+                d.stats.getCount(.loop),
+            });
+            try out.print("{s}\n", .{ss_str});
+        }
+    }
+}
+
+fn cmdAlign(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var ref_path: ?[]const u8 = null;
+    var mod_path: ?[]const u8 = null;
+    var all_atom = false;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--ref") or std.mem.eql(u8, args[i], "-r")) {
+            ref_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--model") or std.mem.eql(u8, args[i], "-m")) {
+            mod_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--all-atom")) {
+            all_atom = true;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (ref_path == null) {
+            ref_path = args[i];
+        } else if (mod_path == null) {
+            mod_path = args[i];
+        }
+    }
+    const rp = ref_path orelse return error.MissingRef;
+    const mp = mod_path orelse return error.MissingModel;
+
+    var ref_s = try zbiokit.structure.parseFile(allocator, io, rp, .{ .skip_water = true });
+    defer ref_s.deinit();
+    var mod_s = try zbiokit.structure.parseFile(allocator, io, mp, .{ .skip_water = true });
+    defer mod_s.deinit();
+
+    const a = try zbiokit.align_mod.compareStructures(allocator, &ref_s, &mod_s, all_atom);
+
+    if (json) {
+        try out.print("{{\"matched\":{d},\"ref_res\":{d},\"model_res\":{d},\"ca_rmsd\":{d:.6},\"tm_score\":{d:.6},\"tm_d0\":{d:.6},\"gdt_ts\":{d:.6},\"gdt_ha\":{d:.6},\"lddt_ca\":{d:.6}", .{
+            a.n_matched_res,
+            a.n_ref_res,
+            a.n_model_res,
+            a.ca_rmsd,
+            a.tm_score,
+            a.tm_d0,
+            a.gdt_ts,
+            a.gdt_ha,
+            a.lddt_ca,
+        });
+        if (a.backbone_rmsd) |v| try out.print(",\"backbone_rmsd\":{d:.6}", .{v}) else try out.writeAll(",\"backbone_rmsd\":null");
+        if (a.all_atom_rmsd) |v| try out.print(",\"all_atom_rmsd\":{d:.6}", .{v}) else try out.writeAll(",\"all_atom_rmsd\":null");
+        if (a.lddt_all_atom) |v| try out.print(",\"lddt_all_atom\":{d:.6}", .{v}) else try out.writeAll(",\"lddt_all_atom\":null");
+        if (a.dockq) |dq| {
+            try out.print(",\"dockq\":{{\"dockq\":{d:.6},\"fnat\":{d:.6},\"irmsd\":{d:.6},\"lrmsd\":{d:.6},\"native_contacts\":{d},\"common_contacts\":{d},\"interface_residues\":{d}}}", .{
+                dq.dockq, dq.fnat, dq.irmsd, dq.lrmsd, dq.native_contacts, dq.common_contacts, dq.interface_residues,
+            });
+        } else {
+            try out.writeAll(",\"dockq\":null");
+        }
+        try out.writeAll("}\n");
+    } else {
+        try out.print("matched={d}/{d} ca_rmsd={d:.4} A", .{ a.n_matched_res, a.n_ref_res, a.ca_rmsd });
+        if (a.backbone_rmsd) |v| try out.print(" bb_rmsd={d:.4} A", .{v});
+        if (a.all_atom_rmsd) |v| try out.print(" aa_rmsd={d:.4} A", .{v});
+        try out.print("\ntm_score={d:.5} (d0={d:.4}) gdt_ts={d:.5} gdt_ha={d:.5} lddt_ca={d:.5}", .{ a.tm_score, a.tm_d0, a.gdt_ts, a.gdt_ha, a.lddt_ca });
+        if (a.lddt_all_atom) |v| try out.print(" lddt_aa={d:.5}", .{v});
+        try out.writeByte('\n');
+        if (a.dockq) |dq| {
+            try out.print("dockq={d:.5} fnat={d:.5} ({d}/{d}) irmsd={d:.4} A lrmsd={d:.4} A iface_res={d}\n", .{
+                dq.dockq, dq.fnat, dq.common_contacts, dq.native_contacts, dq.irmsd, dq.lrmsd, dq.interface_residues,
+            });
+        }
+    }
+}
+
+fn cmdGeom(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var chain: ?[]const u8 = null;
+    var res_start: ?i32 = null;
+    var res_end: ?i32 = null;
+    var json = false;
+    var summary_only = false;
+    var batch = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--chain")) {
+            chain = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--res-start")) {
+            res_start = try std.fmt.parseInt(i32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--res-end")) {
+            res_end = try std.fmt.parseInt(i32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, args[i], "--summary")) {
+            summary_only = true;
+        } else if (std.mem.eql(u8, args[i], "--batch")) {
+            batch = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    const paths = try collectInputs(allocator, io, in_path);
+    defer freeInputs(allocator, paths);
+
+    for (paths) |p| {
+        var s = try zbiokit.structure.parseFile(allocator, io, p, .{});
+        defer s.deinit();
+        var g = try zbiokit.geom.calculate(allocator, &s, .{
+            .chain = chain,
+            .res_start = res_start,
+            .res_end = res_end,
+        });
+        defer g.deinit();
+
+        if (json) {
+            try out.print("{{\"file\":\"{s}\",\"n_residues\":{d},\"rama_eval\":{d},\"rama_favored_pct\":{d:.2},\"rama_outlier_pct\":{d:.2},\"cis_peptides\":{d},\"cis_non_pro\":{d},\"bond_outliers\":{d},\"angle_outliers\":{d},\"chirality_outliers\":{d},\"rmsz_bonds\":{d:.4},\"rmsz_angles\":{d:.4}", .{
+                std.fs.path.basename(p),
+                g.summary.n_residues,
+                g.summary.n_rama_eval,
+                g.summary.ramaFavoredPct(),
+                g.summary.ramaOutlierPct(),
+                g.summary.n_cis_peptides,
+                g.summary.n_cis_non_pro,
+                g.summary.n_bond_outliers,
+                g.summary.n_angle_outliers,
+                g.summary.n_chirality_outliers,
+                g.summary.rmsz_bonds,
+                g.summary.rmsz_angles,
+            });
+            if (!summary_only and !batch and paths.len == 1) {
+                try out.writeAll(",\"residues\":[");
+                for (g.residues, 0..) |r, idx| {
+                    if (idx > 0) try out.writeByte(',');
+                    try out.print("{{\"chain\":\"{s}\",\"seq\":{d},\"ins\":\"{s}\",\"comp\":\"{s}\",\"rama\":\"{s}\"", .{
+                        s.chainName(r.chain_idx), r.seq_id, if (r.ins_code != 0) &[_]u8{r.ins_code} else "", r.comp_id, @tagName(r.rama_region),
+                    });
+                    if (r.phi) |v| try out.print(",\"phi\":{d:.4}", .{v}) else try out.writeAll(",\"phi\":null");
+                    if (r.psi) |v| try out.print(",\"psi\":{d:.4}", .{v}) else try out.writeAll(",\"psi\":null");
+                    if (r.omega) |v| try out.print(",\"omega\":{d:.4}", .{v}) else try out.writeAll(",\"omega\":null");
+                    if (r.chi1) |v| try out.print(",\"chi1\":{d:.4}", .{v}) else try out.writeAll(",\"chi1\":null");
+                    if (r.chi2) |v| try out.print(",\"chi2\":{d:.4}", .{v}) else try out.writeAll(",\"chi2\":null");
+                    if (r.chi3) |v| try out.print(",\"chi3\":{d:.4}", .{v}) else try out.writeAll(",\"chi3\":null");
+                    if (r.chi4) |v| try out.print(",\"chi4\":{d:.4}", .{v}) else try out.writeAll(",\"chi4\":null");
+                    try out.writeByte('}');
+                }
+                try out.writeByte(']');
+            }
+            try out.writeAll("}\n");
+        } else {
+            try out.print("{s}: res={d} rama_fav={d:.1}% rama_out={d:.1}% cis={d} (non_pro={d}) bond_out={d} angle_out={d} chir_out={d} rmsz_b={d:.3} rmsz_a={d:.3}\n", .{
+                std.fs.path.basename(p),
+                g.summary.n_residues,
+                g.summary.ramaFavoredPct(),
+                g.summary.ramaOutlierPct(),
+                g.summary.n_cis_peptides,
+                g.summary.n_cis_non_pro,
+                g.summary.n_bond_outliers,
+                g.summary.n_angle_outliers,
+                g.summary.n_chirality_outliers,
+                g.summary.rmsz_bonds,
+                g.summary.rmsz_angles,
+            });
+        }
+    }
+}
+
+fn cmdContact(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var mode: []const u8 = "interactions";
+    var cutoff: f64 = 4.5;
+    var scope: zbiokit.contact.Scope = .inter_residue;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--mode")) {
+            mode = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--cutoff")) {
+            cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--scope")) {
+            const sv = try argVal(args, &i);
+            if (std.mem.eql(u8, sv, "inter_chain")) scope = .inter_chain else if (std.mem.eql(u8, sv, "all")) scope = .all else scope = .inter_residue;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+
+    if (std.mem.eql(u8, mode, "atom")) {
+        const ac = try zbiokit.contact.atomContacts(allocator, &s, cutoff, scope, true);
+        defer allocator.free(ac);
+        if (json) {
+            try out.print("{{\"mode\":\"atom\",\"cutoff\":{d:.2},\"count\":{d}}}\n", .{ cutoff, ac.len });
+        } else {
+            try out.print("atom_contacts={d} (cutoff={d:.2} A)\n", .{ ac.len, cutoff });
+        }
+    } else if (std.mem.eql(u8, mode, "residue")) {
+        const rc = try zbiokit.contact.residueContacts(allocator, &s, cutoff, scope, true);
+        defer allocator.free(rc);
+        if (json) {
+            try out.print("{{\"mode\":\"residue\",\"cutoff\":{d:.2},\"count\":{d}}}\n", .{ cutoff, rc.len });
+        } else {
+            try out.print("residue_contacts={d} (cutoff={d:.2} A)\n", .{ rc.len, cutoff });
+        }
+    } else if (std.mem.eql(u8, mode, "clash")) {
+        var cl = try zbiokit.contact.clashscore(allocator, &s, 0.4, true);
+        defer cl.deinit();
+        if (json) {
+            try out.print("{{\"mode\":\"clash\",\"n_clashes\":{d},\"n_atoms_eval\":{d},\"clashscore\":{d:.4}}}\n", .{ cl.clashes.len, cl.n_atoms_eval, cl.clashscore });
+        } else {
+            try out.print("clashes={d} n_atoms={d} clashscore={d:.2}\n", .{ cl.clashes.len, cl.n_atoms_eval, cl.clashscore });
+        }
+    } else {
+        var inter = try zbiokit.contact.detectInteractions(allocator, &s, scope);
+        defer inter.deinit();
+        const c = inter.counts;
+        if (json) {
+            try out.print("{{\"mode\":\"interactions\",\"hbonds\":{d},\"salt_bridges\":{d},\"pi_stacking\":{d},\"hydrophobic\":{d},\"metal_coord\":{d}}}\n", .{ c.hbonds, c.salt_bridges, c.pi_stacking, c.hydrophobic, c.metal_coord });
+        } else {
+            try out.print("hbonds={d} salt_bridges={d} pi_stacking={d} hydrophobic={d} metal_coord={d}\n", .{ c.hbonds, c.salt_bridges, c.pi_stacking, c.hydrophobic, c.metal_coord });
+        }
+    }
+}
+
+fn cmdInterface(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var points: u32 = 100;
+    var probe: f64 = 1.4;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--points")) {
+            points = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--probe")) {
+            probe = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    const res = try zbiokit.interface.analyze(allocator, &s, points, probe);
+    if (json) {
+        try out.print("{{\"file\":\"{s}\",\"n_chains\":{d},\"total_sasa\":{d:.2},\"sum_monomer_sasa\":{d:.2},\"bsa\":{d:.2},\"interface_residues\":{d},\"interface_contacts\":{d},\"hbonds\":{d},\"salt_bridges\":{d},\"pi_stacking\":{d},\"hydrophobic\":{d},\"metal_coord\":{d}}}\n", .{
+            std.fs.path.basename(in_path),
+            res.n_chains,
+            res.total_sasa,
+            res.sum_monomer_sasa,
+            res.bsa,
+            res.n_interface_residues,
+            res.n_interface_contacts,
+            res.interactions.hbonds,
+            res.interactions.salt_bridges,
+            res.interactions.pi_stacking,
+            res.interactions.hydrophobic,
+            res.interactions.metal_coord,
+        });
+    } else {
+        try out.print("{s}: chains={d} total_sasa={d:.2} A^2 bsa={d:.2} A^2 iface_res={d} contacts={d} hbonds={d} salt={d} pi={d} hydroph={d} metal={d}\n", .{
+            std.fs.path.basename(in_path),
+            res.n_chains,
+            res.total_sasa,
+            res.bsa,
+            res.n_interface_residues,
+            res.n_interface_contacts,
+            res.interactions.hbonds,
+            res.interactions.salt_bridges,
+            res.interactions.pi_stacking,
+            res.interactions.hydrophobic,
+            res.interactions.metal_coord,
+        });
+    }
+}
+
+fn cmdQc(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var ref_path: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var fmt: ?zbiokit.qc.OutputFormat = null;
+    var threads: usize = 0;
+    var points: u32 = 100;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--ref") or std.mem.eql(u8, args[i], "-r")) {
+            ref_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--out") or std.mem.eql(u8, args[i], "-o")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--format") or std.mem.eql(u8, args[i], "-f")) {
+            const fv = try argVal(args, &i);
+            if (std.mem.eql(u8, fv, "csv")) fmt = .csv else if (std.mem.eql(u8, fv, "parquet") or std.mem.eql(u8, fv, "pq")) fmt = .parquet else fmt = .jsonl;
+        } else if (std.mem.eql(u8, args[i], "--threads") or std.mem.eql(u8, args[i], "-j")) {
+            threads = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--points")) {
+            points = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    const out_fmt: zbiokit.qc.OutputFormat = fmt orelse blk: {
+        if (out_path) |op| {
+            if (std.ascii.endsWithIgnoreCase(op, ".parquet") or std.ascii.endsWithIgnoreCase(op, ".pq")) break :blk .parquet;
+            if (std.ascii.endsWithIgnoreCase(op, ".csv")) break :blk .csv;
+        }
+        break :blk .jsonl;
+    };
+
+    var ref_opt: ?zbiokit.structure.Structure = null;
+    defer if (ref_opt) |*rs| rs.deinit();
+    if (ref_path) |rp| {
+        ref_opt = try zbiokit.structure.parseFile(allocator, io, rp, .{ .skip_water = true });
+    }
+
+    const paths = try collectInputs(allocator, io, in_path);
+    defer freeInputs(allocator, paths);
+
+    const records = try zbiokit.qc.evaluateFiles(allocator, io, paths, .{
+        .n_threads = threads,
+        .sasa_points = points,
+        .ref_struct = if (ref_opt) |*rs| rs else null,
+    });
+    defer zbiokit.qc.freeRecords(allocator, records);
+
+    if (out_path) |op| {
+        const f = try std.Io.Dir.cwd().createFile(io, op, .{});
+        defer f.close(io);
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = f.writerStreaming(io, &fbuf);
+        switch (out_fmt) {
+            .jsonl => try zbiokit.qc.writeJsonl(&fw.interface, records),
+            .csv => try zbiokit.qc.writeCsv(&fw.interface, records),
+            .parquet => try zbiokit.qc.writeParquet(allocator, &fw.interface, records),
+        }
+        try fw.interface.flush();
+        try out.print("wrote {d} records to {s} ({s})\n", .{ records.len, op, @tagName(out_fmt) });
+    } else {
+        switch (out_fmt) {
+            .jsonl => try zbiokit.qc.writeJsonl(out, records),
+            .csv => try zbiokit.qc.writeCsv(out, records),
+            .parquet => try zbiokit.qc.writeParquet(allocator, out, records),
+        }
+    }
+}
+
+fn cmdPrep(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var asm_sel: commons.prep.AssemblySelection = .first;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--out") or std.mem.eql(u8, args[i], "-o")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--assembly")) {
+            const av = try argVal(args, &i);
+            if (std.mem.eql(u8, av, "asym") or std.mem.eql(u8, av, "asymmetric_unit")) {
+                asm_sel = .asymmetric_unit;
+            } else if (std.mem.eql(u8, av, "canonical")) {
+                asm_sel = .canonical;
+            } else if (std.mem.eql(u8, av, "first")) {
+                asm_sel = .first;
+            } else {
+                asm_sel = .{ .by_id = av };
+            }
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    const op = out_path orelse return error.MissingOutput;
+    const text = try commons.io.compress.readFileMaybeCompressed(allocator, io, in_path, 512 * 1024 * 1024);
+    defer allocator.free(text);
+    var ens = try commons.prep.prepareMmcifEnsemble(allocator, text, .{ .assembly = asm_sel });
+    defer ens.deinit();
+
+    const f = try std.Io.Dir.cwd().createFile(io, op, .{});
+    defer f.close(io);
+    var fbuf: [64 * 1024]u8 = undefined;
+    var fw = f.writerStreaming(io, &fbuf);
+    if (commons.io.compress.gzip.hasExtension(op)) {
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try commons.prep.writeEnsembleMmcif(&aw.writer, &ens);
+        const gz = try commons.io.compress.gzip.compressSlice(allocator, aw.written(), .default);
+        defer allocator.free(gz);
+        try fw.interface.writeAll(gz);
+    } else {
+        try commons.prep.writeEnsembleMmcif(&fw.interface, &ens);
+    }
+    try fw.interface.flush();
+    try out.print("prep: {d} conformer(s) written to {s}\n", .{ ens.conformers.len, op });
+}
+
+fn cmdBcif(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    if (args.len < 1) return error.MissingBcifAction;
+    const action = args[0];
+    var input: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--out") or std.mem.eql(u8, args[i], "-o")) {
+            out_path = try argVal(args, &i);
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    const op = out_path orelse return error.MissingOutput;
+
+    const raw = try commons.io.compress.readFileMaybeCompressed(allocator, io, in_path, 512 * 1024 * 1024);
+    defer allocator.free(raw);
+
+    if (std.mem.eql(u8, action, "encode")) {
+        // Build a minimal BinaryCIF document from parsed Structure atom_site.
+        var s = try zbiokit.structure.parseBytes(allocator, in_path, raw, .{});
+        defer s.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const n = s.atomCount();
+        const v_grp = try aa.alloc(commons.io.bcif.Value, n);
+        const v_id = try aa.alloc(commons.io.bcif.Value, n);
+        const v_sym = try aa.alloc(commons.io.bcif.Value, n);
+        const v_atm = try aa.alloc(commons.io.bcif.Value, n);
+        const v_cmp = try aa.alloc(commons.io.bcif.Value, n);
+        const v_ch = try aa.alloc(commons.io.bcif.Value, n);
+        const v_seq = try aa.alloc(commons.io.bcif.Value, n);
+        const v_x = try aa.alloc(commons.io.bcif.Value, n);
+        const v_y = try aa.alloc(commons.io.bcif.Value, n);
+        const v_z = try aa.alloc(commons.io.bcif.Value, n);
+        const v_occ = try aa.alloc(commons.io.bcif.Value, n);
+        const v_bf = try aa.alloc(commons.io.bcif.Value, n);
+        const v_mod = try aa.alloc(commons.io.bcif.Value, n);
+
+        for (0..n) |k| {
+            const r = s.atom_res[k];
+            v_grp[k] = .{ .text = if (s.atom_is_hetatm[k]) "HETATM" else "ATOM" };
+            v_id[k] = .{ .text = try std.fmt.allocPrint(aa, "{d}", .{s.serial[k]}) };
+            v_sym[k] = .{ .text = s.atomElement(k) };
+            v_atm[k] = .{ .text = s.atomName(k) };
+            v_cmp[k] = .{ .text = s.resCompId(r) };
+            v_ch[k] = .{ .text = s.resChainId(r) };
+            v_seq[k] = .{ .text = try std.fmt.allocPrint(aa, "{d}", .{s.res_seq_id[r]}) };
+            v_x[k] = .{ .text = try std.fmt.allocPrint(aa, "{d:.3}", .{s.x[k]}) };
+            v_y[k] = .{ .text = try std.fmt.allocPrint(aa, "{d:.3}", .{s.y[k]}) };
+            v_z[k] = .{ .text = try std.fmt.allocPrint(aa, "{d:.3}", .{s.z[k]}) };
+            v_occ[k] = .{ .text = try std.fmt.allocPrint(aa, "{d:.2}", .{s.occupancy[k]}) };
+            v_bf[k] = .{ .text = try std.fmt.allocPrint(aa, "{d:.2}", .{s.bfactor[k]}) };
+            v_mod[k] = .{ .text = "1" };
+        }
+        const cols = [_]commons.io.bcif.Column{
+            .{ .name = "group_PDB", .values = v_grp },
+            .{ .name = "id", .values = v_id },
+            .{ .name = "type_symbol", .values = v_sym },
+            .{ .name = "label_atom_id", .values = v_atm },
+            .{ .name = "label_comp_id", .values = v_cmp },
+            .{ .name = "label_asym_id", .values = v_ch },
+            .{ .name = "label_seq_id", .values = v_seq },
+            .{ .name = "Cartn_x", .values = v_x },
+            .{ .name = "Cartn_y", .values = v_y },
+            .{ .name = "Cartn_z", .values = v_z },
+            .{ .name = "occupancy", .values = v_occ },
+            .{ .name = "B_iso_or_equiv", .values = v_bf },
+            .{ .name = "pdbx_PDB_model_num", .values = v_mod },
+        };
+        const cats = [_]commons.io.bcif.Category{.{ .name = "atom_site", .columns = &cols }};
+        const blocks = [_]commons.io.bcif.DataBlock{.{ .name = "ZB", .categories = &cats }};
+        const encoded = try commons.io.bcif.encode(allocator, .{ .arena = arena, .blocks = &blocks });
+        defer allocator.free(encoded);
+
+        const f = try std.Io.Dir.cwd().createFile(io, op, .{});
+        defer f.close(io);
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = f.writerStreaming(io, &fbuf);
+        try fw.interface.writeAll(encoded);
+        try fw.interface.flush();
+        try out.print("bcif encode: {d} atoms -> {d} bytes ({s})\n", .{ n, encoded.len, op });
+    } else if (std.mem.eql(u8, action, "decode")) {
+        var doc = try commons.io.bcif.parse(allocator, raw);
+        defer doc.deinit();
+        const f = try std.Io.Dir.cwd().createFile(io, op, .{});
+        defer f.close(io);
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = f.writerStreaming(io, &fbuf);
+        const w = &fw.interface;
+        for (doc.blocks) |blk| {
+            try w.print("data_{s}\n#\n", .{blk.name});
+            for (blk.categories) |cat| {
+                if (cat.columns.len == 0) continue;
+                try w.writeAll("loop_\n");
+                for (cat.columns) |col| try w.print("_{s}.{s}\n", .{ cat.name, col.name });
+                for (0..cat.rowCount()) |r| {
+                    for (cat.columns, 0..) |col, ci| {
+                        if (ci > 0) try w.writeByte(' ');
+                        const v = col.values[r];
+                        switch (v.kind) {
+                            .not_applicable => try w.writeByte('.'),
+                            .unknown => try w.writeByte('?'),
+                            .present => try w.writeAll(if (v.text.len > 0) v.text else "."),
+                        }
+                    }
+                    try w.writeByte('\n');
+                }
+                try w.writeAll("#\n");
+            }
+        }
+        try fw.interface.flush();
+        try out.print("bcif decode: {d} block(s) -> {s}\n", .{ doc.blocks.len, op });
+    } else {
+        return error.InvalidBcifAction;
+    }
+}
+
+fn cmdSasa(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var points: u32 = 100;
+    var probe: f64 = 1.4;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--points")) {
+            points = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--probe")) {
+            probe = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    const total = try zbiokit.interface.computeSasaTotal(allocator, &s, null, points, probe);
+    if (json) {
+        try out.print("{{\"file\":\"{s}\",\"total_sasa\":{d:.4},\"points\":{d},\"probe\":{d:.2}}}\n", .{ std.fs.path.basename(in_path), total, points, probe });
+    } else {
+        try out.print("total_sasa={d:.2} A^2 (zsasa Shrake-Rupley, points={d}, probe={d:.2})\n", .{ total, points, probe });
+    }
+}
+
+fn cmdHyd(allocator: Allocator, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var ph: ?f32 = null;
+    var no_opt = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--out") or std.mem.eql(u8, args[i], "-o")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--ph")) {
+            ph = try std.fmt.parseFloat(f32, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--no-opt")) {
+            no_opt = true;
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    const res = try zhyd.run.processFile(allocator, .{
+        .input_path = in_path,
+        .output_path = out_path,
+        .ph = ph,
+        .no_opt = no_opt,
+        .format = zhyd.run.detectFormat(in_path),
+        .quiet = true,
+    });
+    try out.print("zhyd: placed={d} residues={d} movers={d}\n", .{ res.n_placed, res.n_residues, res.n_movers });
+}
+
+fn elementToAtomicNum(elem: []const u8) u8 {
+    if (elem.len == 0) return 6;
+    if (elem.len == 1) {
+        return switch (std.ascii.toUpper(elem[0])) {
+            'H' => 1,
+            'C' => 6,
+            'N' => 7,
+            'O' => 8,
+            'F' => 9,
+            'P' => 15,
+            'S' => 16,
+            'I' => 53,
+            else => 6,
+        };
+    }
+    if (std.ascii.eqlIgnoreCase(elem, "CL")) return 17;
+    if (std.ascii.eqlIgnoreCase(elem, "BR")) return 35;
+    if (std.ascii.eqlIgnoreCase(elem, "SE")) return 34;
+    if (std.ascii.eqlIgnoreCase(elem, "ZN")) return 30;
+    if (std.ascii.eqlIgnoreCase(elem, "MG")) return 12;
+    if (std.ascii.eqlIgnoreCase(elem, "CA")) return 20;
+    if (std.ascii.eqlIgnoreCase(elem, "FE")) return 26;
+    if (std.ascii.eqlIgnoreCase(elem, "MN")) return 25;
+    if (std.ascii.eqlIgnoreCase(elem, "CU")) return 29;
+    return 6;
+}
+
+fn buildZpocketAtomData(allocator: Allocator, s: *const zbiokit.structure.Structure, include_het: bool) !zpocket.types.AtomData {
+    var count: usize = 0;
+    for (0..s.atomCount()) |i| {
+        if (!include_het and s.atom_is_hetatm[i]) continue;
+        if (zbiokit.structure.isHydrogenElement(s.atomElement(i))) continue;
+        count += 1;
+    }
+    const xs = try allocator.alloc(f64, count);
+    const ys = try allocator.alloc(f64, count);
+    const zs = try allocator.alloc(f64, count);
+    const vdws = try allocator.alloc(f64, count);
+    const bfs = try allocator.alloc(f64, count);
+    const anames = try allocator.alloc(zpocket.types.FixedString4, count);
+    const rnames = try allocator.alloc(zpocket.types.FixedString5, count);
+    const cids = try allocator.alloc(zpocket.types.FixedString4, count);
+    const rnums = try allocator.alloc(i32, count);
+    const elems = try allocator.alloc(u8, count);
+    const polars = try allocator.alloc(bool, count);
+
+    var idx: usize = 0;
+    for (0..s.atomCount()) |i| {
+        if (!include_het and s.atom_is_hetatm[i]) continue;
+        const el = s.atomElement(i);
+        if (zbiokit.structure.isHydrogenElement(el)) continue;
+        const r = s.atom_res[i];
+        xs[idx] = s.x[i];
+        ys[idx] = s.y[i];
+        zs[idx] = s.z[i];
+        vdws[idx] = zbiokit.contact.vdwRadius(el);
+        bfs[idx] = @floatCast(s.bfactor[i]);
+        anames[idx] = zpocket.types.FixedString4.fromSlice(s.atomName(i));
+        rnames[idx] = zpocket.types.FixedString5.fromSlice(s.resCompId(r));
+        cids[idx] = zpocket.types.FixedString4.fromSlice(s.resChainId(r));
+        rnums[idx] = s.res_seq_id[r];
+        const z = elementToAtomicNum(el);
+        elems[idx] = z;
+        polars[idx] = (z == 7 or z == 8 or z == 16);
+        idx += 1;
+    }
+
+    return .{
+        .x = xs,
+        .y = ys,
+        .z = zs,
+        .vdw_radius = vdws,
+        .bfactor = bfs,
+        .atom_name = anames,
+        .residue_name = rnames,
+        .chain_id = cids,
+        .residue_num = rnums,
+        .element = elems,
+        .is_polar = polars,
+        .allocator = allocator,
+    };
+}
+
+fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var top_k: usize = 10;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--top")) {
+            top_k = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    var det = try buildZpocketAtomData(allocator, &s, false);
+    defer det.deinit();
+    var sasa_a = try buildZpocketAtomData(allocator, &s, true);
+    defer sasa_a.deinit();
+    var res = try zpocket.pipeline.detectPockets(allocator, det, sasa_a, .{});
+    defer res.deinit();
+
+    const show = @min(top_k, res.pockets.len);
+    if (json) {
+        try out.print("{{\"file\":\"{s}\",\"n_pockets\":{d},\"top\":[", .{ std.fs.path.basename(in_path), res.pockets.len });
+        for (res.pockets[0..show], 0..) |p, idx| {
+            if (idx > 0) try out.writeByte(',');
+            const vol: f64 = if (p.descriptors) |d| d.volume else 0.0;
+            try out.print("{{\"rank\":{d},\"drug_score\":{d:.4},\"score\":{d:.4},\"volume\":{d:.2},\"n_spheres\":{d}}}", .{ idx + 1, p.drug_score, p.score, vol, p.sphere_indices.len });
+        }
+        try out.writeAll("]}\n");
+    } else {
+        try out.print("zpocket: detected {d} pocket(s)\n", .{res.pockets.len});
+        for (res.pockets[0..show], 0..) |p, idx| {
+            const vol: f64 = if (p.descriptors) |d| d.volume else 0.0;
+            try out.print("  #{d}: drug_score={d:.3} score={d:.3} vol={d:.1} A^3 spheres={d}\n", .{ idx + 1, p.drug_score, p.score, vol, p.sphere_indices.len });
+        }
+    }
+}
+
+fn cmdFixer(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var ph: f32 = 7.0;
+    var add_h = true;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--out") or std.mem.eql(u8, args[i], "-o")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--ph")) {
+            ph = try std.fmt.parseFloat(f32, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--no-hydrogens")) {
+            add_h = false;
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    const op = out_path orelse return error.MissingOutput;
+    const raw = try commons.io.compress.readFileMaybeCompressed(allocator, io, in_path, 512 * 1024 * 1024);
+    defer allocator.free(raw);
+    const is_pdb = std.ascii.endsWithIgnoreCase(commons.io.compress.stripExtension(in_path), ".pdb") or
+        std.ascii.endsWithIgnoreCase(commons.io.compress.stripExtension(in_path), ".ent");
+    var res = try zfixer.fixer.fixBufferWithIo(allocator, io, raw, is_pdb, .{
+        .ph = ph,
+        .add_hydrogens = add_h,
+        .quiet = true,
+    });
+    defer res.model.deinit();
+    defer res.report.deinit();
+
+    const f = try std.Io.Dir.cwd().createFile(io, op, .{});
+    defer f.close(io);
+    var fbuf: [64 * 1024]u8 = undefined;
+    var fw = f.writerStreaming(io, &fbuf);
+    if (std.ascii.endsWithIgnoreCase(op, ".pdb")) {
+        try zfixer.writer.writePdb(&fw.interface, &res.model, res.report.disulfides, res.report.solvent.box);
+    } else {
+        try zfixer.writer.writeCif(&fw.interface, &res.model, res.report.disulfides, res.report.solvent.box);
+    }
+    try fw.interface.flush();
+
+    try out.print("zfixer: residues={d} atoms={d} added_heavy={d} added_h={d} disulfides={d}\n", .{
+        res.report.n_final_residues,
+        res.report.n_final_atoms,
+        res.report.n_missing_heavy_atoms_added,
+        res.report.n_hydrogens_added,
+        res.report.n_disulfides,
+    });
+}
+
+fn cmdPka(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, errw: *std.Io.Writer) !void {
+    if (!build_options.propka) {
+        try errw.writeAll("pka subcommand requires building with -Dpropka=true (LGPL-2.1 zpropka).\n");
+        return error.PropkaDisabled;
+    }
+    const zpropka = @import("zpropka");
+    var input: ?[]const u8 = null;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    const pdb_bytes = try s.toPdbBytes(allocator);
+    defer allocator.free(pdb_bytes);
+
+    var params = try zpropka.Parameters.loadDefault(allocator);
+    defer params.deinit();
+    var mc = try zpropka.runPdb(allocator, &params, pdb_bytes, std.fs.path.basename(in_path), .{});
+    defer mc.deinit();
+    if (json) {
+        try zpropka.json_output.writeJson(out, mc, std.fs.path.basename(in_path));
+    } else {
+        try zpropka.output.writeSummarySection(out, mc, "1A");
+    }
+}
