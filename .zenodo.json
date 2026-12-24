@@ -1,0 +1,21 @@
+{
+  "title": "zbiokit",
+  "description": "<p>Unified biomolecular structure preparation and downstream analysis toolkit in pure Zig (DSSP, VIA-align, LoL-align, geometry, contacts, interfaces, SASA, hydrogen placement, pockets, fixing, pKa, and Parquet/JSONL QC).</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Nagae, Tsubasa",
+      "affiliation": "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University",
+      "orcid": "0009-0003-2202-8741"
+    }
+  ],
+  "keywords": [
+    "structural-biology",
+    "bioinformatics",
+    "protein-structure",
+    "mmcif",
+    "zig"
+  ]
+}
