@@ -62,8 +62,14 @@ the `-Dpropka=true` build flag.
 - **DSSP**: Kabsch W & Sander C, *Biopolymers* 22(12):2577–2637 (1983).
 - **Bond/angle ideal geometry**: Engh RA & Huber R, *Acta Crystallogr A* 47:392–400 (1991);
   *International Tables for Crystallography* F (2001).
-- **Explicit-hydrogen clashscore & H-bond allowance**: Word JM et al., *J Mol Biol*
+- **Explicit-hydrogen clashscore & H-bond allowance (`src/clash.zig`, `src/contact.zig`)**: Word JM et al., *J Mol Biol*
   285(4):1711–1733 (1999); Chen VB et al., *Acta Crystallogr D* 66:12–21 (2010).
+- **Analytical χ1/χ2 rotamer modes & MolProbity composite score (`src/rotamer.zig`)**:
+  Clean-room parametric wrapped-angle modes based on published peaks in Lovell SC et al.,
+  *Proteins* 40(3):389–408 (2000) ("Penultimate Rotamer Library"), Hintze BJ et al.,
+  *Proteins* 84(9):1177–1189 (2016) (Top8000), and the composite quality score equation
+  from Chen VB et al., *Acta Crystallogr D* 66(1):12–21 (2010). Zero GPL code or raw
+  external rotamer density tables copied.
 
 ## Sibling Library Dependencies
 - `zbiokit-commons`, `zsasa`, `zhyd`, `zpocket`, `zfixer`, `zchem`: MIT-licensed companion libraries.

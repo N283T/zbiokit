@@ -12,6 +12,8 @@ const structure_mod = @import("structure.zig");
 const dssp = @import("dssp.zig");
 const geom = @import("geom.zig");
 const contact = @import("contact.zig");
+const clash = @import("clash.zig");
+const rotamer = @import("rotamer.zig");
 const interface = @import("interface.zig");
 const align_mod = @import("align.zig");
 
@@ -44,7 +46,14 @@ pub const QcRecord = struct {
     rama_favored_pct: f64 = 0.0,
     rama_outlier_pct: f64 = 0.0,
     cis_peptides: i32 = 0,
+    n_clashes: i32 = 0,
     clashscore: f64 = 0.0,
+    worst_clash_overlap: f64 = 0.0,
+    rotamer_eval: i32 = 0,
+    rotamer_favored_pct: f64 = 0.0,
+    rotamer_allowed_pct: f64 = 0.0,
+    rotamer_outlier_pct: f64 = 0.0,
+    molprobity_score: f64 = 0.0,
     total_sasa: f64 = 0.0,
     interface_bsa: f64 = 0.0,
     interface_hbonds: i32 = 0,
@@ -65,6 +74,9 @@ pub fn evaluateStructure(allocator: Allocator, name: []const u8, s: *const struc
     var g = try geom.calculate(allocator, s, .{});
     defer g.deinit();
 
+    var rot = try rotamer.evaluateFromGeom(allocator, &g);
+    defer rot.deinit();
+
     var h_struct_opt: ?structure_mod.Structure = null;
     defer if (h_struct_opt) |*hs| hs.deinit();
     if (cfg.with_h) {
@@ -72,9 +84,9 @@ pub fn evaluateStructure(allocator: Allocator, name: []const u8, s: *const struc
     }
 
     var cl = if (h_struct_opt) |*hs|
-        try contact.clashscoreWithH(allocator, hs, 0.4)
+        try clash.evaluate(allocator, hs, .{ .overlap_cutoff = 0.4, .with_h = true, .ph = cfg.ph }, true)
     else
-        try contact.clashscore(allocator, s, 0.4, true);
+        try clash.compute(allocator, s, .{ .overlap_cutoff = 0.4, .with_h = false });
     defer cl.deinit();
     const iface = try interface.analyzeOptions(allocator, s, cfg.sasa_points, cfg.probe_radius, false, null);
     var ihb_count: usize = iface.interactions.hbonds;
@@ -86,6 +98,10 @@ pub fn evaluateStructure(allocator: Allocator, name: []const u8, s: *const struc
         }
     }
 
+    const rama_fav = g.summary.ramaFavoredPct();
+    const rota_out = rot.summary.outlierPct();
+    const mp_score = rotamer.molprobityScore(cl.clashscore, rama_fav, rota_out);
+
     var rec = QcRecord{
         .name = try allocator.dupe(u8, name),
         .n_chains = @intCast(s.chainCount()),
@@ -96,10 +112,17 @@ pub fn evaluateStructure(allocator: Allocator, name: []const u8, s: *const struc
         .dssp_helix_pct = d.stats.helixFraction() * 100.0,
         .dssp_sheet_pct = d.stats.sheetFraction() * 100.0,
         .dssp_coil_pct = d.stats.coilFraction() * 100.0,
-        .rama_favored_pct = g.summary.ramaFavoredPct(),
+        .rama_favored_pct = rama_fav,
         .rama_outlier_pct = g.summary.ramaOutlierPct(),
         .cis_peptides = @intCast(g.summary.n_cis_peptides),
+        .n_clashes = @intCast(cl.clashes.len),
         .clashscore = cl.clashscore,
+        .worst_clash_overlap = cl.worst_overlap,
+        .rotamer_eval = @intCast(rot.summary.n_evaluated),
+        .rotamer_favored_pct = rot.summary.favoredPct(),
+        .rotamer_allowed_pct = rot.summary.allowedPct(),
+        .rotamer_outlier_pct = rota_out,
+        .molprobity_score = mp_score,
         .total_sasa = iface.total_sasa,
         .interface_bsa = iface.bsa,
         .interface_hbonds = @intCast(ihb_count),
@@ -223,7 +246,7 @@ pub fn evaluateFiles(
 
 pub fn writeJsonl(writer: *std.Io.Writer, records: []const QcRecord) !void {
     for (records) |r| {
-        try writer.print("{{\"name\":\"{s}\",\"ok\":{s},\"n_chains\":{d},\"n_residues\":{d},\"n_atoms\":{d},\"n_heavy_atoms\":{d},\"mean_bfactor\":{d:.4},\"dssp_helix_pct\":{d:.2},\"dssp_sheet_pct\":{d:.2},\"dssp_coil_pct\":{d:.2},\"rama_favored_pct\":{d:.2},\"rama_outlier_pct\":{d:.2},\"cis_peptides\":{d},\"clashscore\":{d:.2},\"total_sasa\":{d:.2},\"interface_bsa\":{d:.2},\"interface_hbonds\":{d},\"interface_salt_bridges\":{d}", .{
+        try writer.print("{{\"name\":\"{s}\",\"ok\":{s},\"n_chains\":{d},\"n_residues\":{d},\"n_atoms\":{d},\"n_heavy_atoms\":{d},\"mean_bfactor\":{d:.4},\"dssp_helix_pct\":{d:.2},\"dssp_sheet_pct\":{d:.2},\"dssp_coil_pct\":{d:.2},\"rama_favored_pct\":{d:.2},\"rama_outlier_pct\":{d:.2},\"cis_peptides\":{d},\"n_clashes\":{d},\"clashscore\":{d:.2},\"worst_clash_overlap\":{d:.4},\"rotamer_eval\":{d},\"rotamer_favored_pct\":{d:.2},\"rotamer_allowed_pct\":{d:.2},\"rotamer_outlier_pct\":{d:.2},\"molprobity_score\":{d:.4},\"total_sasa\":{d:.2},\"interface_bsa\":{d:.2},\"interface_hbonds\":{d},\"interface_salt_bridges\":{d}", .{
             r.name,
             if (r.ok) "true" else "false",
             r.n_chains,
@@ -237,7 +260,14 @@ pub fn writeJsonl(writer: *std.Io.Writer, records: []const QcRecord) !void {
             r.rama_favored_pct,
             r.rama_outlier_pct,
             r.cis_peptides,
+            r.n_clashes,
             r.clashscore,
+            r.worst_clash_overlap,
+            r.rotamer_eval,
+            r.rotamer_favored_pct,
+            r.rotamer_allowed_pct,
+            r.rotamer_outlier_pct,
+            r.molprobity_score,
             r.total_sasa,
             r.interface_bsa,
             r.interface_hbonds,
@@ -253,9 +283,9 @@ pub fn writeJsonl(writer: *std.Io.Writer, records: []const QcRecord) !void {
 }
 
 pub fn writeCsv(writer: *std.Io.Writer, records: []const QcRecord) !void {
-    try writer.writeAll("name,ok,n_chains,n_residues,n_atoms,n_heavy_atoms,mean_bfactor,dssp_helix_pct,dssp_sheet_pct,dssp_coil_pct,rama_favored_pct,rama_outlier_pct,cis_peptides,clashscore,total_sasa,interface_bsa,interface_hbonds,interface_salt_bridges,ca_rmsd,tm_score,gdt_ts,lddt_ca,dockq\n");
+    try writer.writeAll("name,ok,n_chains,n_residues,n_atoms,n_heavy_atoms,mean_bfactor,dssp_helix_pct,dssp_sheet_pct,dssp_coil_pct,rama_favored_pct,rama_outlier_pct,cis_peptides,n_clashes,clashscore,worst_clash_overlap,rotamer_eval,rotamer_favored_pct,rotamer_allowed_pct,rotamer_outlier_pct,molprobity_score,total_sasa,interface_bsa,interface_hbonds,interface_salt_bridges,ca_rmsd,tm_score,gdt_ts,lddt_ca,dockq\n");
     for (records) |r| {
-        try writer.print("{s},{s},{d},{d},{d},{d},{d:.4},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d},{d:.2},{d:.2},{d:.2},{d},{d},", .{
+        try writer.print("{s},{s},{d},{d},{d},{d},{d:.4},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d},{d},{d:.2},{d:.4},{d},{d:.2},{d:.2},{d:.2},{d:.4},{d:.2},{d:.2},{d},{d},", .{
             r.name,
             if (r.ok) "true" else "false",
             r.n_chains,
@@ -269,7 +299,14 @@ pub fn writeCsv(writer: *std.Io.Writer, records: []const QcRecord) !void {
             r.rama_favored_pct,
             r.rama_outlier_pct,
             r.cis_peptides,
+            r.n_clashes,
             r.clashscore,
+            r.worst_clash_overlap,
+            r.rotamer_eval,
+            r.rotamer_favored_pct,
+            r.rotamer_allowed_pct,
+            r.rotamer_outlier_pct,
+            r.molprobity_score,
             r.total_sasa,
             r.interface_bsa,
             r.interface_hbonds,
@@ -311,8 +348,22 @@ pub fn writeParquet(allocator: Allocator, writer: *std.Io.Writer, records: []con
     defer allocator.free(ro_pct);
     const cis = try allocator.alloc(i32, n);
     defer allocator.free(cis);
-    const clash = try allocator.alloc(f64, n);
-    defer allocator.free(clash);
+    const n_clashes = try allocator.alloc(i32, n);
+    defer allocator.free(n_clashes);
+    const clash_sc = try allocator.alloc(f64, n);
+    defer allocator.free(clash_sc);
+    const worst_ov = try allocator.alloc(f64, n);
+    defer allocator.free(worst_ov);
+    const rot_eval = try allocator.alloc(i32, n);
+    defer allocator.free(rot_eval);
+    const rot_fav = try allocator.alloc(f64, n);
+    defer allocator.free(rot_fav);
+    const rot_all = try allocator.alloc(f64, n);
+    defer allocator.free(rot_all);
+    const rot_out = try allocator.alloc(f64, n);
+    defer allocator.free(rot_out);
+    const mp_sc = try allocator.alloc(f64, n);
+    defer allocator.free(mp_sc);
     const sasa = try allocator.alloc(f64, n);
     defer allocator.free(sasa);
     const bsa = try allocator.alloc(f64, n);
@@ -356,7 +407,14 @@ pub fn writeParquet(allocator: Allocator, writer: *std.Io.Writer, records: []con
         rf_pct[i] = r.rama_favored_pct;
         ro_pct[i] = r.rama_outlier_pct;
         cis[i] = r.cis_peptides;
-        clash[i] = r.clashscore;
+        n_clashes[i] = r.n_clashes;
+        clash_sc[i] = r.clashscore;
+        worst_ov[i] = r.worst_clash_overlap;
+        rot_eval[i] = r.rotamer_eval;
+        rot_fav[i] = r.rotamer_favored_pct;
+        rot_all[i] = r.rotamer_allowed_pct;
+        rot_out[i] = r.rotamer_outlier_pct;
+        mp_sc[i] = r.molprobity_score;
         sasa[i] = r.total_sasa;
         bsa[i] = r.interface_bsa;
         ihb[i] = r.interface_hbonds;
@@ -388,7 +446,14 @@ pub fn writeParquet(allocator: Allocator, writer: *std.Io.Writer, records: []con
         .{ .name = "rama_favored_pct", .values = .{ .double = rf_pct } },
         .{ .name = "rama_outlier_pct", .values = .{ .double = ro_pct } },
         .{ .name = "cis_peptides", .values = .{ .int32 = cis } },
-        .{ .name = "clashscore", .values = .{ .double = clash } },
+        .{ .name = "n_clashes", .values = .{ .int32 = n_clashes } },
+        .{ .name = "clashscore", .values = .{ .double = clash_sc } },
+        .{ .name = "worst_clash_overlap", .values = .{ .double = worst_ov } },
+        .{ .name = "rotamer_eval", .values = .{ .int32 = rot_eval } },
+        .{ .name = "rotamer_favored_pct", .values = .{ .double = rot_fav } },
+        .{ .name = "rotamer_allowed_pct", .values = .{ .double = rot_all } },
+        .{ .name = "rotamer_outlier_pct", .values = .{ .double = rot_out } },
+        .{ .name = "molprobity_score", .values = .{ .double = mp_sc } },
         .{ .name = "total_sasa", .values = .{ .double = sasa } },
         .{ .name = "interface_bsa", .values = .{ .double = bsa } },
         .{ .name = "interface_hbonds", .values = .{ .int32 = ihb } },
