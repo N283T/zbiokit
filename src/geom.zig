@@ -10,14 +10,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const structure_mod = @import("structure.zig");
+const rama8000 = @import("rama8000.zig");
 const Structure = structure_mod.Structure;
 const Vec3 = structure_mod.Vec3;
 
 pub const RamaClass = enum {
     general,
+    ile_val,
     gly,
     pro,
     pre_pro,
+    cis_pro,
 };
 
 pub const RamaRegion = enum {
@@ -50,6 +53,7 @@ pub const ResidueGeom = struct {
     chi4: ?f64 = null,
     rama_class: RamaClass = .general,
     rama_region: RamaRegion = .na,
+    rama_score: ?f64 = null,
     is_cis: bool = false,
     is_trans: bool = false,
     ca_chirality_ok: ?bool = null,
@@ -195,88 +199,33 @@ fn computeChi(s: *const Structure, r: usize, comp: []const u8, chi_num: u8) ?f64
 }
 
 // ============================================================================
-// Ramachandran classification (Top8000 / Richardson-style analytic contours)
+// Ramachandran classification (smooth Top8000 `rama8000` 2°×2° contours)
 // ============================================================================
 
-fn inBox(phi: f64, psi: f64, pmin: f64, pmax: f64, smin: f64, smax: f64) bool {
-    return phi >= pmin and phi <= pmax and psi >= smin and psi <= smax;
+fn toRama8000Class(cls: RamaClass) rama8000.Class {
+    return switch (cls) {
+        .general => .general,
+        .ile_val => .ile_val,
+        .gly => .gly,
+        .pro => .trans_pro,
+        .pre_pro => .pre_pro,
+        .cis_pro => .cis_pro,
+    };
 }
 
-/// Analytic class-specific Ramachandran region check (general, Gly, Pro, pre-Pro).
-/// Note: Approximates Richardson Top8000/MolProbity 98%/99.95% density contours via
-/// smooth bounding boxes (documented caveat vs full 2°×2° Top8000 lookup tables).
+/// Smooth periodic bilinear-interpolated Top8000 `rama8000` density score (CC BY 4.0).
+pub fn ramachandranScore(phi: f64, psi: f64, cls: RamaClass) f64 {
+    return rama8000.score(phi, psi, toRama8000Class(cls));
+}
+
+/// Class-specific MolProbity/Top8000 Ramachandran region check (general, Ile/Val, Gly,
+/// trans-Pro, pre-Pro, cis-Pro) using embedded 2°×2° contour tables.
 pub fn classifyRamachandran(phi: f64, psi: f64, cls: RamaClass) RamaRegion {
-    switch (cls) {
-        .general => {
-            // Favored: right-handed α (incl. 3/10 & C-cap shoulder), β-sheet / PPII, left-handed α.
-            if (inBox(phi, psi, -120, -35, -62, 5) or
-                inBox(phi, psi, -175, -42, 92, 180) or
-                inBox(phi, psi, -175, -60, -180, -148) or
-                inBox(phi, psi, 38, 88, 5, 72))
-            {
-                return .favored;
-            }
-            if (inBox(phi, psi, -180, -20, -85, 30) or
-                inBox(phi, psi, -180, -25, 60, 180) or
-                inBox(phi, psi, -180, -40, -180, -128) or
-                inBox(phi, psi, 20, 120, -25, 105))
-            {
-                return .allowed;
-            }
-            return .outlier;
-        },
-        .gly => {
-            if (inBox(phi, psi, -120, -35, -65, 20) or
-                inBox(phi, psi, 35, 120, -20, 65) or
-                inBox(phi, psi, -180, -50, 100, 180) or
-                inBox(phi, psi, 50, 180, -180, -100) or
-                inBox(phi, psi, -180, -100, -180, -120) or
-                inBox(phi, psi, 100, 180, 120, 180))
-            {
-                return .favored;
-            }
-            if (inBox(phi, psi, -180, -15, -180, 180) or
-                inBox(phi, psi, 15, 180, -180, 180) or
-                inBox(phi, psi, -180, 180, -180, -90) or
-                inBox(phi, psi, -180, 180, 90, 180))
-            {
-                return .allowed;
-            }
-            return .outlier;
-        },
-        .pro => {
-            if (inBox(phi, psi, -98, -35, 115, 180) or
-                inBox(phi, psi, -98, -35, -180, -145) or
-                inBox(phi, psi, -98, -35, -58, 12))
-            {
-                return .favored;
-            }
-            if (inBox(phi, psi, -115, -22, -78, 40) or
-                inBox(phi, psi, -115, -22, 90, 180) or
-                inBox(phi, psi, -115, -22, -180, -130))
-            {
-                return .allowed;
-            }
-            return .outlier;
-        },
-        .pre_pro => {
-            if (inBox(phi, psi, -170, -40, 90, 180) or
-                inBox(phi, psi, -170, -55, -180, -148) or
-                inBox(phi, psi, -110, -38, -60, 0) or
-                inBox(phi, psi, 40, 82, 18, 70))
-            {
-                return .favored;
-            }
-            if (inBox(phi, psi, -180, -20, 60, 180) or
-                inBox(phi, psi, -145, -25, -78, 25) or
-                inBox(phi, psi, -180, -45, -180, -135) or
-                inBox(phi, psi, 28, 100, 0, 90))
-            {
-                return .allowed;
-            }
-            return .outlier;
-        },
-    }
+    return switch (rama8000.classify(phi, psi, toRama8000Class(cls))) {
+        .favored => .favored,
+        .allowed => .allowed,
+        .outlier => .outlier,
+    };
 }
 
 // ============================================================================
@@ -376,15 +325,27 @@ pub fn calculate(allocator: Allocator, s: *const Structure, opts: GeometryOption
         rg.chi3 = computeChi(s, r, comp, 3);
         rg.chi4 = computeChi(s, r, comp, 4);
 
-        // Ramachandran class & region
+        // Ramachandran class & region (Top8000 6-class contour evaluation)
         const is_gly = std.ascii.eqlIgnoreCase(comp, "GLY");
         const is_pro = std.ascii.eqlIgnoreCase(comp, "PRO") or std.ascii.eqlIgnoreCase(comp, "HYP");
+        const is_ile_val = std.ascii.eqlIgnoreCase(comp, "ILE") or std.ascii.eqlIgnoreCase(comp, "VAL");
+        const prev_is_cis = has_prev and idx > 0 and list.items[idx - 1].is_cis;
         const next_is_pro = has_next and blk: {
             const nc = s.resCompId(prot_idx.items[idx + 1]);
             break :blk std.ascii.eqlIgnoreCase(nc, "PRO") or std.ascii.eqlIgnoreCase(nc, "HYP");
         };
-        rg.rama_class = if (is_gly) .gly else if (is_pro) .pro else if (next_is_pro) .pre_pro else .general;
+        rg.rama_class = if (is_gly)
+            .gly
+        else if (is_pro)
+            (if (prev_is_cis) .cis_pro else .pro)
+        else if (next_is_pro)
+            .pre_pro
+        else if (is_ile_val)
+            .ile_val
+        else
+            .general;
         if (rg.phi != null and rg.psi != null) {
+            rg.rama_score = ramachandranScore(rg.phi.?, rg.psi.?, rg.rama_class);
             rg.rama_region = classifyRamachandran(rg.phi.?, rg.psi.?, rg.rama_class);
             summary.n_rama_eval += 1;
             switch (rg.rama_region) {
@@ -516,4 +477,6 @@ test "dihedralDeg matches IUPAC sign convention and Ramachandran regions" {
     try std.testing.expectEqual(RamaRegion.outlier, classifyRamachandran(150.0, -30.0, .general));
     try std.testing.expectEqual(RamaRegion.favored, classifyRamachandran(90.0, 10.0, .gly));
     try std.testing.expectEqual(RamaRegion.favored, classifyRamachandran(-65.0, 145.0, .pro));
+    try std.testing.expectEqual(RamaRegion.favored, classifyRamachandran(-75.0, 155.0, .cis_pro));
+    try std.testing.expectEqual(RamaRegion.favored, classifyRamachandran(-125.0, 130.0, .ile_val));
 }

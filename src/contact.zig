@@ -6,6 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const commons = @import("zbiokit_commons");
+const zhyd = @import("zhyd");
 const structure_mod = @import("structure.zig");
 const Structure = structure_mod.Structure;
 const Vec3 = structure_mod.Vec3;
@@ -497,6 +498,228 @@ pub fn clashscore(allocator: Allocator, s: *const Structure, overlap_cutoff: f64
         .allocator = allocator,
         .clashes = try clashes.toOwnedSlice(allocator),
         .n_atoms_eval = n_eval,
+        .clashscore = score,
+    };
+}
+
+// ============================================================================
+// Optional explicit-hydrogen mode (`--with-h` / `--protonate`, powered by `zhyd` in memory)
+// ============================================================================
+
+/// Protonate `s` completely in memory using the linked `zhyd` library (zero temp files).
+pub fn protonateInMemory(allocator: Allocator, s: *const Structure, ph: ?f32, optimize: bool) !Structure {
+    const pdb_bytes = try s.toPdbBytes(allocator);
+    defer allocator.free(pdb_bytes);
+
+    var buf_out = try zhyd.run.processSourceToBuffer(
+        allocator,
+        .{
+            .input_path = "zbiokit_mem.pdb",
+            .format = .pdb,
+            .ph = ph,
+            .no_opt = !optimize,
+            .quiet = true,
+            .strip_h = true,
+        },
+        pdb_bytes,
+        false,
+        false,
+    );
+    defer buf_out.deinit(allocator);
+
+    return try structure_mod.parseBytes(allocator, "zbiokit_mem_h.pdb", buf_out.output, .{
+        .skip_water = true,
+        .dedup_altloc = true,
+    });
+}
+
+/// Find the covalently bonded same-residue heavy atom (`d <= 1.35 Å`) for hydrogen `hi`.
+fn findBondedHeavy(s: *const Structure, hi: usize) ?u32 {
+    const r = s.atom_res[hi];
+    const hp = s.atomPos(hi);
+    var best_d2: f64 = 1.35 * 1.35;
+    var best_ai: ?u32 = null;
+    var ai = s.res_atom_start[r];
+    while (ai < s.res_atom_end[r]) : (ai += 1) {
+        if (ai == hi) continue;
+        if (structure_mod.isHydrogenElement(s.atomElement(ai))) continue;
+        const d2 = distSq(hp, s.atomPos(ai));
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_ai = ai;
+        }
+    }
+    return best_ai;
+}
+
+inline fn hbondAngleDeg(donor: Vec3, h: Vec3, acceptor: Vec3) f64 {
+    const v1 = sub(donor, h);
+    const v2 = sub(acceptor, h);
+    const denom = norm(v1) * norm(v2);
+    if (denom <= 1e-12) return 0.0;
+    return std.math.acos(std.math.clamp(dot(v1, v2) / denom, -1.0, 1.0)) * (180.0 / std.math.pi);
+}
+
+/// Explicit-hydrogen geometric H-bond & non-covalent interaction detection.
+/// Uses `D-H...A` geometry (`D...A <= 3.5 Å`, `H...A <= 2.6 Å`, `∠D-H...A >= 120°`)
+/// on a structure that already contains hydrogens (e.g. from `protonateInMemory`).
+pub fn detectInteractionsWithH(allocator: Allocator, s: *const Structure, scope: Scope) !InteractionResult {
+    // Start from heavy-atom salt bridges, π-stacking, hydrophobic, metal coordination,
+    // and replace heavy-atom H-bond proxy with explicit D-H...A H-bonds.
+    var base = try detectInteractions(allocator, s, scope);
+    defer base.deinit();
+
+    var out: std.ArrayList(Interaction) = .empty;
+    errdefer out.deinit(allocator);
+    var counts = InteractionCounts{};
+
+    for (base.interactions) |it| {
+        if (it.kind == .hbond) continue;
+        try out.append(allocator, it);
+        switch (it.kind) {
+            .salt_bridge => counts.salt_bridges += 1,
+            .pi_stacking => counts.pi_stacking += 1,
+            .hydrophobic => counts.hydrophobic += 1,
+            .metal_coord => counts.metal_coord += 1,
+            .hbond => unreachable,
+        }
+    }
+
+    const n = s.atomCount();
+    const coords = try s.atomCoords(allocator);
+    defer allocator.free(coords);
+
+    var grid_opt = try commons.spatial.Grid.init(allocator, coords, 2.65);
+    defer if (grid_opt) |*g| g.deinit(allocator);
+
+    for (0..n) |hi| {
+        if (!structure_mod.isHydrogenElement(s.atomElement(hi))) continue;
+        const di = findBondedHeavy(s, hi) orelse continue;
+        const de = s.atomElement(di);
+        if (!isPolarElem(de)) continue;
+        const rh = s.atom_res[hi];
+        const ch = s.res_chain[rh];
+        const dp = coords[di];
+        const hp = coords[hi];
+
+        if (grid_opt) |*g| {
+            if (g.neighbors(hp)) |it_val| {
+                var it = it_val;
+                while (it.next()) |ai_u32| {
+                    const ai: usize = ai_u32;
+                    if (ai == di or ai == hi) continue;
+                    const ae = s.atomElement(ai);
+                    if (!isPolarElem(ae)) continue;
+                    const ra = s.atom_res[ai];
+                    if (scope == .inter_residue and ra == rh) continue;
+                    if (scope == .inter_chain and std.mem.eql(u8, s.chainName(ch), s.chainName(s.res_chain[ra]))) continue;
+                    const ap = coords[ai];
+                    const d_ha = @sqrt(distSq(hp, ap));
+                    if (d_ha > 2.6) continue;
+                    const d_da = @sqrt(distSq(dp, ap));
+                    if (d_da > 3.5) continue;
+                    const ang = hbondAngleDeg(dp, hp, ap);
+                    if (ang >= 120.0) {
+                        try out.append(allocator, .{
+                            .kind = .hbond,
+                            .atom_a = di,
+                            .atom_b = @intCast(ai),
+                            .res_a = rh,
+                            .res_b = ra,
+                            .distance = d_da,
+                            .angle_deg = ang,
+                        });
+                        counts.hbonds += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    return .{
+        .allocator = allocator,
+        .interactions = try out.toOwnedSlice(allocator),
+        .counts = counts,
+    };
+}
+
+/// MolProbity-style all-atom explicit-hydrogen clashscore (`overlap >= 0.4 Å`) with
+/// standard polar H radius (`1.00 Å`), nonpolar H radius (`1.17 Å`), and `-0.40 Å`
+/// H-bond overlap allowance for favorable `D-H...A` contacts (`∠ >= 100°`).
+pub fn clashscoreWithH(allocator: Allocator, s: *const Structure, overlap_cutoff: f64) !ClashResult {
+    const n = s.atomCount();
+    const coords = try s.atomCoords(allocator);
+    defer allocator.free(coords);
+    const radii = try allocator.alloc(f64, n);
+    defer allocator.free(radii);
+    const parent_heavy = try allocator.alloc(?u32, n);
+    defer allocator.free(parent_heavy);
+    const is_polar_h = try allocator.alloc(bool, n);
+    defer allocator.free(is_polar_h);
+
+    for (0..n) |i| {
+        const el = s.atomElement(i);
+        if (structure_mod.isHydrogenElement(el)) {
+            const p = findBondedHeavy(s, i);
+            parent_heavy[i] = p;
+            const pol = if (p) |pi| isPolarElem(s.atomElement(pi)) else false;
+            is_polar_h[i] = pol;
+            radii[i] = if (pol) 1.00 else 1.17;
+        } else {
+            parent_heavy[i] = null;
+            is_polar_h[i] = false;
+            radii[i] = vdwRadius(el);
+        }
+    }
+
+    var clashes: std.ArrayList(Clash) = .empty;
+    errdefer clashes.deinit(allocator);
+
+    var grid_opt = try commons.spatial.Grid.init(allocator, coords, 4.2);
+    defer if (grid_opt) |*g| g.deinit(allocator);
+
+    for (0..n) |i| {
+        const ri = s.atom_res[i];
+        const ci = s.res_chain[ri];
+        const seq_i = s.res_seq_id[ri];
+
+        if (grid_opt) |*g| {
+            if (g.neighbors(coords[i])) |it_val| {
+                var it = it_val;
+                while (it.next()) |j_u32| {
+                    const j: usize = j_u32;
+                    if (j <= i) continue;
+                    const rj = s.atom_res[j];
+                    if (ri == rj) continue;
+                    if (std.mem.eql(u8, s.chainName(ci), s.chainName(s.res_chain[rj])) and @abs(@as(i64, seq_i) - @as(i64, s.res_seq_id[rj])) <= 1) continue;
+                    const d = @sqrt(distSq(coords[i], coords[j]));
+                    var ov = (radii[i] + radii[j]) - d;
+                    if (ov < overlap_cutoff) continue;
+                    if (d < 2.25 and std.mem.eql(u8, s.atomName(i), "SG") and std.mem.eql(u8, s.atomName(j), "SG")) continue;
+                    if (isMetal(s.atomElement(i)) or isMetal(s.atomElement(j))) continue;
+                    // Apply MolProbity H-bond overlap allowance (-0.40 Å) for polar D-H...A geometry.
+                    if (is_polar_h[i] and isPolarElem(s.atomElement(j))) {
+                        if (parent_heavy[i]) |di| {
+                            if (hbondAngleDeg(coords[di], coords[i], coords[j]) >= 100.0) ov -= 0.40;
+                        }
+                    } else if (is_polar_h[j] and isPolarElem(s.atomElement(i))) {
+                        if (parent_heavy[j]) |dj| {
+                            if (hbondAngleDeg(coords[dj], coords[j], coords[i]) >= 100.0) ov -= 0.40;
+                        }
+                    }
+                    if (ov >= overlap_cutoff) {
+                        try clashes.append(allocator, .{ .atom_a = @intCast(i), .atom_b = @intCast(j), .res_a = ri, .res_b = rj, .distance = d, .overlap = ov });
+                    }
+                }
+            }
+        }
+    }
+
+    const score = if (n > 0) 1000.0 * @as(f64, @floatFromInt(clashes.items.len)) / @as(f64, @floatFromInt(n)) else 0.0;
+    return .{
+        .allocator = allocator,
+        .clashes = try clashes.toOwnedSlice(allocator),
+        .n_atoms_eval = n,
         .clashscore = score,
     };
 }

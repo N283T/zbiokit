@@ -4,14 +4,16 @@ Unified downstream biomolecular structural analysis, quality-control, and struct
 
 `zbiokit` ties together the 3-tier ZBioKit stack without temporary files:
 - **Foundation (`zbiokit-commons`)**: single-pass SIMD mmCIF / BinaryCIF / PDB parsing with transparent `.gz` / `.zst` / `.lz4` decompression, Lean 4-verified uniform spatial grid (`spatial.Grid`), LPT multi-threaded scheduling, Apache Parquet writer, and biological assembly preparation (`prep`).
-- **Core single-parse modules** (operating directly on `zbiokit.structure.Structure`): `dssp`, `align` (`align_mod`), `geom`, `contact`, `interface`, and `qc`.
-- **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zhyd`, `zpocket`, `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
+- **Core single-parse modules** (operating directly on `zbiokit.structure.Structure`): `dssp`, `align` (`align_mod`), `via_align`, `lol_align`, `rama8000`, `geom`, `contact`, `interface`, and `qc`.
+- **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zhyd` (also powers in-memory `--with-h`/`--protonate`), `zpocket`, `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
+- **Clean-room & formal verification**: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for MIT/Apache-2.0/CC BY 4.0 provenance (zero GPL code copied) and `proofs/LolAlignBounds.lean` for the pure Lean 4 proof of LoL-align fixed-point distance-pair scoring bounds and branch-and-bound pruning soundness.
 
 ## Build
 
 Requires Zig 0.17.1 and sibling checkouts under `..` (`zbiokit-commons`, `zsasa`, `zhyd`, `zpocket`, `zfixer`, `zchem`, plus `zpropka` when `-Dpropka=true`).
 
 ```bash
+lean proofs/LolAlignBounds.lean
 zig fmt --check src/ build.zig
 zig build test --summary all
 zig build -Dtarget=x86_64-linux-gnu
@@ -29,11 +31,11 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 | Subcommand | Description |
 | --- | --- |
 | `zbiokit dssp` | 8-state DSSP (`H,G,I,E,B,T,S,C`) + PPII (`P`) & Kabsch-Sander H-bond energies (`--batch`, `--json`) |
-| `zbiokit align` | Kabsch Cα/backbone/all-atom RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, and DockQ v2 for dimers |
-| `zbiokit geom` | φ/ψ/ω, χ1–χ4, Ramachandran favored/allowed/outlier (general, Gly, Pro, pre-Pro), cis-peptides, Engh-Huber bond/angle z-scores, Cα chirality (`--chain`, `--res-start`, `--res-end`, `--batch`, `--json`) |
-| `zbiokit contact` | Spatial-grid atom/residue contacts, H-bonds, salt bridges, π-stacking, hydrophobic contacts, metal coordination, and MolProbity-style clashscore (`overlap >= 0.4 Å`) |
-| `zbiokit interface` | Total SASA & inter-chain BSA (via `zsasa`), interface residues/contacts, and inter-chain interactions |
-| `zbiokit qc` | Single-parse LPT multi-threaded batch QC hub emitting `jsonl`, `csv`, or Snappy-compressed Apache `parquet` (with optional `--ref` alignment & DockQ v2 metrics) |
+| `zbiokit align` | Kabsch Cα/backbone/all-atom RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, DockQ v2, plus `--method via` (clean-room VIA-align w/ built-in DSSP, Viterbi pLDDT mask, Dali Z-score, `--superpose`) & `--method lol` (clean-room LoL-align w/ Lean 4-verified pruning & posterior MEA) |
+| `zbiokit geom` | φ/ψ/ω, χ1–χ4, smooth Top8000 `rama8000` 2°×2° Ramachandran (6 classes: general, Ile/Val, Gly, trans-Pro, pre-Pro, cis-Pro; CC BY 4.0), cis-peptides, Engh-Huber bond/angle z-scores, Cα chirality (`--chain`, `--res-start`, `--res-end`, `--batch`, `--json`) |
+| `zbiokit contact` | Spatial-grid atom/residue contacts, H-bonds, salt bridges, π-stacking, hydrophobic contacts, metal coordination, MolProbity-style clashscore (`overlap >= 0.4 Å`), and optional `--with-h`/`--protonate` (in-memory `zhyd`, D-H…A geometry & H-bond clash allowance) |
+| `zbiokit interface` | Total SASA & inter-chain BSA (via `zsasa`), interface residues/contacts, and inter-chain interactions (`--with-h`/`--protonate`, `--ph`) |
+| `zbiokit qc` | Single-parse LPT multi-threaded batch QC hub emitting `jsonl`, `csv`, or Snappy-compressed Apache `parquet` (with optional `--ref` alignment & DockQ v2, `--with-h`/`--protonate`) |
 | `zbiokit prep` | Biological assembly expansion & cleaning (delegates to `zbiokit_commons.prep`) |
 | `zbiokit bcif` | BinaryCIF 0.3.x `encode`/`decode` (delegates to `zbiokit_commons.io.bcif`) |
 | `zbiokit sasa` / `hyd` / `pocket` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zhyd`, `zpocket`, `zfixer`, and `zpropka` |
@@ -103,11 +105,47 @@ Structures read from `/Users/n283t/datasets/data/pdb/structures/divided/mmCIF/`:
 | 4 | `119.2 ms` | `251.6 struct/s` | `3.88×` |
 | 8 | `78.1 ms` | `384.2 struct/s` | `5.92×` |
 
+## Wave 5: VIA-align, LoL-align, Top8000 `rama8000` & H-Aware QC
+
+Reproduce:
+
+```bash
+lean proofs/LolAlignBounds.lean
+python3 scripts/verify_wave5_bench.py
+```
+
+### 1. Remote Homolog vs Non-Homolog Benchmark (`n = 22`: 10 pos / 12 neg)
+
+| Method / Metric | AUROC | Mean Wall Time (incl. `.cif.gz` parse + DSSP) | `1mbo:1ash` (~15% seq id) | `5l33:1oh0` | `5l33:1ar0` |
+| --- | ---: | ---: | --- | --- | --- |
+| `align --method via` (`Z-score`) | `1.0000` | `77.2 ms/pair` | `Z=17.80`, `1.988 Å`, `139 res`, `TM=0.819` | `Z=13.26`, `2.083 Å`, `104 res`, `TM=0.795` | `Z=11.99`, `2.433 Å`, `103 res`, `TM=0.752` |
+| `align --method lol` (`LoL score`) | `1.0000` | `45.5 ms/pair` | `LoL=3954.3`, `1.980 Å`, `139 res`, `TM=0.819` | `LoL=2645.0`, `2.214 Å`, `104 res`, `TM=0.786` | `LoL=2459.1`, `2.594 Å`, `104 res`, `TM=0.736` |
+
+- `proofs/LolAlignBounds.lean`: pure Lean 4.36.0 (no Mathlib, zero `sorry`, zero custom axioms) proves symmetry, monotonicity, exact length/row upper bounds, and branch-and-bound pruning soundness for the fixed-point local log-odds distance-pair score.
+- `--superpose <out.pdb|.cif>` verified on `1mbo:1ash` (4 Å core fit, chains A and B).
+
+### 2. Smooth Top8000 `rama8000` Ramachandran (CC BY 4.0)
+
+Embedded 180×180 2°×2° grids (`src/rama8000_data.bin`, 135 KB RLE-packed, periodic bilinear interpolation) across all 6 MolProbity classes (`general`, `ile_val`, `gly`, `trans_pro`, `pre_pro`, `cis_pro`):
+- High-quality crystals: `1crn` `97.7%` fav (`0.0%` out), `1ubq` `100.0%` fav (`0.0%` out), `1mbo` `97.3%` fav (`0.7%` out), `1ash` `95.9%` fav (`1.4%` out), `5l33` `99.0%` fav (`0.0%` out).
+- Older 1970s unrefined crystals: `1lyz` `74.0%` fav (`8.7%` out), `1tim` `62.5%` fav (`12.4%` out).
+- Perturbed backbone decoy (`1mbo`, Gaussian σ=0.35 Å): `31.0%` fav (`42.8%` out).
+
+### 3. Optional `--with-h` / `--protonate` Mode (in-memory `zhyd`)
+
+Zero temp files; serializes `Structure` to memory, runs `zhyd.run.processSourceToBuffer`, evaluates explicit `D-H…A` H-bonds (`H…A <= 2.6 Å`, `D…A <= 3.5 Å`, `∠ >= 120°`) and all-atom clashscore with `-0.40 Å` MolProbity H-bond overlap allowance:
+- `1crn`: heavy H-bonds `129` → explicit `38`; clashscore `18.35` → `23.15` (648 atoms)
+- `1ubq`: heavy H-bonds `177` → explicit `67`; clashscore `3.32` → `10.56` (1,231 atoms)
+- `1mbo`: heavy H-bonds `599` → explicit `166`; clashscore `7.89` → `18.06` (2,547 atoms)
+- `1bc8`: heavy H-bonds `397` → explicit `105`; clashscore `6.69` → `21.88` (2,240 atoms); single-parse `qc --with-h`: `13.4 ms`
+
 ## Caveats & Limitations
 
-- **Ramachandran classification**: uses analytic class-specific bounding boxes (general, Gly, Pro, pre-Pro) approximating Top8000 contours; full 2°×2° empirical density tables are not yet embedded, so borderline residues report lower `favored%` than MolProbity/phenix.
+- **Ramachandran quantization**: `src/rama8000_data.bin` log-quantizes the CC BY 4.0 Top8000 2°×2° grids to 8-bit (`1e-4`–`1.0`), producing 0.003–0.173% boundary-bin differences relative to raw float64 tables; the `general`/`ile_val`/`gly`/`trans_pro`/`pre_pro`/`cis_pro` classes match Williams et al. (2018) cutoffs.
+- **Seed coverage on edge remote homologs**: on the 22-pair benchmark both `via` and `lol` reach AUROC `1.0000`, though `via` recovered a partial alignment (`83/141` res, `TM=0.527`) on `1mbo:2hhb` and `lol` recovered a partial alignment (`76/140` res) on `1ash:1lh1` (both still ranked above all non-homologs).
+- **Clean-room LoL/VIA differences**: `via_align` and `lol_align` do not include Foldseek/via-align fitted neural encodings, database-wide adjusting/clustering passes, or full Foldseek 3Di tables; scores are intended for fast standalone pairwise alignment and QC.
 - **DSSP parity**: verified directly against `pydssp` Q3 (`91.3–100.0%`; `1crn` differs on 4 `G` 3/10-helix residues), while direct `mkdssp`/`zdssp` 8-state verification is recommended before treating rare `T`/`S`/`P` edge cases as bit-exact.
-- **H-bond & clashscore proxy**: `contact` uses heavy-atom donor/acceptor distance (`<= 3.5 Å`) and Bondi/MolProbity heavy-atom vdW overlaps (`>= 0.4 Å`) rather than explicit-hydrogen geometry.
+- **Default vs `--with-h` contact mode**: default `contact`/`qc` uses heavy-atom donor/acceptor distance (`<= 3.5 Å`) and vdW overlaps (`>= 0.4 Å`) for speed; pass `--with-h` / `--protonate` to invoke in-memory `zhyd` explicit-hydrogen geometry.
 - **Altloc policy**: `Structure` keeps the first-seen conformer per atom name rather than selecting highest occupancy.
 - **DockQ v2**: evaluates the first two polymer chains (receptor = longer chain, ligand = shorter chain) without multi-chain Hungarian permutation matching.
 - **PROPKA license boundary**: `zbiokit pka` is gated behind `-Dpropka=true` (off by default) to isolate `zpropka`'s LGPL-2.1 license.

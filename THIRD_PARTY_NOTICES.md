@@ -1,0 +1,70 @@
+# Third-Party Notices and Clean-Room Attribution
+
+`zbiokit` source code authored in this repository is licensed under the **MIT License**.
+No GPL-licensed source code (e.g., Foldseek, mkdssp, Reduce, or DSSP) has been copied
+into `zbiokit`. Optional LGPL-2.1 integration (`zpropka`) is disabled by default behind
+the `-Dpropka=true` build flag.
+
+## Embedded Reference Data
+
+### Top8000 `rama8000` Ramachandran Contour Grids (`src/rama8000_data.bin`)
+- **Upstream source**: Richardson Lab `reference_data` repository
+  (<https://github.com/rlabduke/reference_data/tree/master/Top8000/Top8000_ramachandran_pct_contour_grids>)
+- **Files used**:
+  - `rama8000-general-noGPIVpreP.data`
+  - `rama8000-ileval-nopreP.data`
+  - `rama8000-gly-sym.data`
+  - `rama8000-transpro.data`
+  - `rama8000-prepro-noGP.data`
+  - `rama8000-cispro.data`
+- **License**: **Creative Commons Attribution 4.0 International (CC BY 4.0)**
+- **Adaptation**: Log-quantized to 8-bit (`1e-4` to `1.0`) and byte-RLE packed by
+  `scripts/gen_rama8000.py` for compact embedding and periodic bilinear interpolation in
+  `src/rama8000.zig`.
+- **Citation**: Williams CJ, Headd JJ, Moriarty NW, Prisant MG, Videau LL, Deis LN,
+  Verma V, Keedy DA, Hintze BJ, Chen VB, Jain S, Lewis SM, Arendall WB 3rd, Snoeyink J,
+  Adams PD, Lovell SC, Richardson JS, Richardson DC. *MolProbity: More and better reference
+  data for improved all-atom structure validation.* Protein Science 27(1):293–315 (2018).
+
+## Clean-Room Algorithm References (Zero Code Copied)
+
+### VIA-align–Compatible Structural Alignment (`src/via_align.zig`)
+- **Reference implementation**: `anthropics/via-align`
+  (<https://github.com/anthropics/via-align>, **Apache-2.0 License**).
+- **Clean-room status**: Implemented independently in pure Zig from the published
+  algorithm description (`METHODS.md`) and classical literature, using `zbiokit`'s own
+  built-in `src/dssp.zig` (zero external `mkdssp` dependency).
+- **Key published methods**:
+  - Holm L & Sander C. *Protein structure comparison by alignment of distance matrices.*
+    J Mol Biol 233(1):123–138 (1993).
+  - Holm L. *Benchmarking fold detection by DaliLite v.5.* Bioinformatics 35(24):5326–5327 (2019).
+  - Viterbi AJ. *Error bounds for convolutional codes and an asymptotically optimum decoding
+    algorithm.* IEEE Trans Inf Theory 13(2):260–269 (1967).
+  - Horn BKP. *Closed-form solution of absolute orientation using unit quaternions.*
+    J Opt Soc Am A 4(4):629–642 (1987).
+
+### LoL-align (`src/lol_align.zig` & `proofs/LolAlignBounds.lean`)
+- **Published method**: Reifenrath L, Steinegger M, Söding J, et al.
+  *LoL-align* (*Nature Methods*, 2026).
+- **Clean-room status**: Strictly clean-room MIT Zig implementation using an analytical
+  closed-form Laplace-vs-Gamma local log-odds distance-pair kernel and soft forward-backward
+  posterior MEA refinement. **Zero GPL code or fitted tables copied from Foldseek.**
+- **Formal verification**: Fixed-point monotonicity, symmetry, upper bound, and
+  branch-and-bound seed-pruning soundness are formally proved in pure Lean 4 in
+  `proofs/LolAlignBounds.lean` (no Mathlib, zero `sorry`, zero custom axioms).
+
+### Classic Structural Biology Methods & Constants
+- **Kabsch superposition / TM-score / GDT**: Kabsch (1976, 1978); Horn (1987);
+  Zhang Y & Skolnick J, *Nucleic Acids Res* 33(7):2302–2309 (2005).
+- **lDDT**: Mariani V, Biasini M, Barbato A, Schwede T, *Bioinformatics* 29(21):2722–2728 (2013).
+- **DockQ v2**: Basu S & Wallner B, *PLoS One* 11(8):e0161879 (2016);
+  Mirabello C & Wallner B, *Bioinformatics* 40(10):btae586 (2024).
+- **DSSP**: Kabsch W & Sander C, *Biopolymers* 22(12):2577–2637 (1983).
+- **Bond/angle ideal geometry**: Engh RA & Huber R, *Acta Crystallogr A* 47:392–400 (1991);
+  *International Tables for Crystallography* F (2001).
+- **Explicit-hydrogen clashscore & H-bond allowance**: Word JM et al., *J Mol Biol*
+  285(4):1711–1733 (1999); Chen VB et al., *Acta Crystallogr D* 66:12–21 (2010).
+
+## Sibling Library Dependencies
+- `zbiokit-commons`, `zsasa`, `zhyd`, `zpocket`, `zfixer`, `zchem`: MIT-licensed companion libraries.
+- `zpropka` (optional, `-Dpropka=true`, **off by default**): LGPL-2.1 boundary isolating PROPKA 3.5.1.

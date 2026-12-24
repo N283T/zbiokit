@@ -26,6 +26,8 @@ pub const QcConfig = struct {
     sasa_points: u32 = 100,
     probe_radius: f64 = 1.4,
     skip_water: bool = true,
+    with_h: bool = false,
+    ph: ?f32 = null,
     ref_struct: ?*const structure_mod.Structure = null,
 };
 
@@ -62,9 +64,27 @@ pub fn evaluateStructure(allocator: Allocator, name: []const u8, s: *const struc
     defer d.deinit();
     var g = try geom.calculate(allocator, s, .{});
     defer g.deinit();
-    var cl = try contact.clashscore(allocator, s, 0.4, true);
+
+    var h_struct_opt: ?structure_mod.Structure = null;
+    defer if (h_struct_opt) |*hs| hs.deinit();
+    if (cfg.with_h) {
+        h_struct_opt = try contact.protonateInMemory(allocator, s, cfg.ph, true);
+    }
+
+    var cl = if (h_struct_opt) |*hs|
+        try contact.clashscoreWithH(allocator, hs, 0.4)
+    else
+        try contact.clashscore(allocator, s, 0.4, true);
     defer cl.deinit();
-    const iface = try interface.analyze(allocator, s, cfg.sasa_points, cfg.probe_radius);
+    const iface = try interface.analyzeOptions(allocator, s, cfg.sasa_points, cfg.probe_radius, false, null);
+    var ihb_count: usize = iface.interactions.hbonds;
+    if (h_struct_opt) |*hs| {
+        if (iface.n_chains >= 2) {
+            var inter_h = try contact.detectInteractionsWithH(allocator, hs, .inter_chain);
+            defer inter_h.deinit();
+            ihb_count = inter_h.counts.hbonds;
+        }
+    }
 
     var rec = QcRecord{
         .name = try allocator.dupe(u8, name),
@@ -82,7 +102,7 @@ pub fn evaluateStructure(allocator: Allocator, name: []const u8, s: *const struc
         .clashscore = cl.clashscore,
         .total_sasa = iface.total_sasa,
         .interface_bsa = iface.bsa,
-        .interface_hbonds = @intCast(iface.interactions.hbonds),
+        .interface_hbonds = @intCast(ihb_count),
         .interface_salt_bridges = @intCast(iface.interactions.salt_bridges),
     };
 

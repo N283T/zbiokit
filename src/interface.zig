@@ -72,6 +72,17 @@ pub fn computeSasaTotal(allocator: Allocator, s: *const Structure, chain_name_fi
 /// and inter-chain non-covalent interactions (H-bonds, salt bridges, π-stacking,
 /// hydrophobic contacts, metal coordination).
 pub fn analyze(allocator: Allocator, s: *const Structure, n_points: u32, probe_radius: f64) !InterfaceSummary {
+    return analyzeOptions(allocator, s, n_points, probe_radius, false, null);
+}
+
+pub fn analyzeOptions(
+    allocator: Allocator,
+    s: *const Structure,
+    n_points: u32,
+    probe_radius: f64,
+    with_h: bool,
+    ph: ?f32,
+) !InterfaceSummary {
     const total_sasa = try computeSasaTotal(allocator, s, null, n_points, probe_radius);
 
     // Group by unique chain name containing at least one heavy atom.
@@ -129,7 +140,11 @@ pub fn analyze(allocator: Allocator, s: *const Structure, n_points: u32, probe_r
         }
         summary.n_interface_residues = iface_res.count();
 
-        var inter = try contact.detectInteractions(allocator, s, .inter_chain);
+        var inter = if (with_h) blk: {
+            var hs = try contact.protonateInMemory(allocator, s, ph, true);
+            defer hs.deinit();
+            break :blk try contact.detectInteractionsWithH(allocator, &hs, .inter_chain);
+        } else try contact.detectInteractions(allocator, s, .inter_chain);
         defer inter.deinit();
         summary.interactions = inter.counts;
     }
