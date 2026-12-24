@@ -14,8 +14,11 @@ license: MIT
 repository-code: "https://github.com/N283T/zbiokit"
 identifiers:
   - type: doi
-    value: "10.5281/zenodo.25595738"
-    description: "Zenodo archive of all releases; resolves to the latest one"
+    value: "10.5281/zenodo.25599127"
+    description: "Zenodo archive for v0.2.0"
+  - type: doi
+    value: "10.5281/zenodo.25595737"
+    description: "Zenodo concept DOI (always resolves to the latest release)"
 keywords:
   - structural-biology
   - bioinformatics
