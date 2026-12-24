@@ -7,12 +7,12 @@ Unified downstream biomolecular structural analysis, quality-control, and struct
 `zbiokit` ties together the 3-tier ZBioKit stack without temporary files:
 - **Foundation (`zbiokit-commons`)**: single-pass SIMD mmCIF / BinaryCIF / PDB parsing with transparent `.gz` / `.zst` / `.lz4` decompression, Lean 4-verified uniform spatial grid (`spatial.Grid`), LPT multi-threaded scheduling, Apache Parquet writer, and biological assembly preparation (`prep`).
 - **Core single-parse modules** (operating directly on `zbiokit.structure.Structure`): `dssp`, `align` (`align_mod`), `via_align`, `lol_align`, `rama8000`, `geom`, `contact`, `interface`, and `qc`.
-- **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zhyd` (also powers in-memory `--with-h`/`--protonate`), `zpocket`, `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
+- **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zsurf` (solvent-excluded surface area, volume, and mesh), `zhyd` (also powers in-memory `--with-h`/`--protonate`), `zpocket`, `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
 - **Clean-room & formal verification**: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for MIT/Apache-2.0/CC BY 4.0 provenance (zero GPL code copied) and `proofs/LolAlignBounds.lean` for the pure Lean 4 proof of LoL-align fixed-point distance-pair scoring bounds and branch-and-bound pruning soundness.
 
 ## Build
 
-Requires Zig 0.17.1 and sibling checkouts under `..` (`zbiokit-commons`, `zsasa`, `zhyd`, `zpocket`, `zfixer`, `zchem`, plus `zpropka` when `-Dpropka=true`).
+Requires Zig 0.17.1 (`build.zig.zon` fetches the pinned public dependencies automatically: `zbiokit-commons`, `zsasa`, `zsurf`, `zhyd`, `zpocket`, `zfixer`, `zchem`, plus lazy `zpropka` when `-Dpropka=true`).
 
 ```bash
 lean proofs/LolAlignBounds.lean
@@ -40,7 +40,7 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 | `zbiokit qc` | Single-parse LPT multi-threaded batch QC hub emitting `jsonl`, `csv`, or Snappy-compressed Apache `parquet` (with optional `--ref` alignment & DockQ v2, `--with-h`/`--protonate`) |
 | `zbiokit prep` | Biological assembly expansion & cleaning (delegates to `zbiokit_commons.prep`) |
 | `zbiokit bcif` | BinaryCIF 0.3.x `encode`/`decode` (delegates to `zbiokit_commons.io.bcif`) |
-| `zbiokit sasa` / `hyd` / `pocket` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zhyd`, `zpocket`, `zfixer`, and `zpropka` |
+| `zbiokit sasa` / `surf` / `hyd` / `pocket` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zsurf`, `zhyd`, `zpocket`, `zfixer`, and `zpropka` |
 
 ## Oracle Verification (Apple M5 Ultra, Zig 0.17.1 ReleaseFast)
 

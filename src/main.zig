@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const zbiokit = @import("zbiokit");
 const commons = @import("zbiokit_commons");
 const zsasa = @import("zsasa");
+const zsurf = @import("zsurf");
 const zhyd = @import("zhyd");
 const zpocket = @import("zpocket");
 const zfixer = @import("zfixer");
@@ -30,6 +31,7 @@ const usage =
     \\
     \\Library-Linked Single-Source-of-Truth Subcommands:
     \\  sasa       --input <file> [--points 100] [--probe 1.4] [--json]
+    \\  surf       --input <file> [--probe 1.4] [--cell 0.2] [--threads N] [--mesh <out.ply|.obj|.glb>] [--mesh-step 0.3] [--hydrogens] [--water] [--json]
     \\  hyd        --input <file> --out <file> [--ph 7.0] [--no-opt]
     \\  pocket     --input <file> [--top 10] [--json]
     \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
@@ -151,6 +153,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdBcif(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "sasa")) {
         try cmdSasa(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "surf")) {
+        try cmdSurf(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "hyd")) {
         try cmdHyd(allocator, sub, out);
     } else if (std.mem.eql(u8, cmd, "pocket")) {
@@ -917,6 +921,115 @@ fn cmdSasa(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std
         try out.print("{{\"file\":\"{s}\",\"total_sasa\":{d:.4},\"points\":{d},\"probe\":{d:.2}}}\n", .{ std.fs.path.basename(in_path), total, points, probe });
     } else {
         try out.print("total_sasa={d:.2} A^2 (zsasa Shrake-Rupley, points={d}, probe={d:.2})\n", .{ total, points, probe });
+    }
+}
+
+fn cmdSurf(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var probe: f64 = 1.4;
+    var cell: f64 = 0.2;
+    var threads: usize = 0;
+    var mesh_path: ?[]const u8 = null;
+    var mesh_step: f64 = 0.3;
+    var keep_h = false;
+    var keep_water = false;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--probe") or std.mem.eql(u8, args[i], "-p")) {
+            probe = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--cell")) {
+            cell = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--threads") or std.mem.eql(u8, args[i], "-t")) {
+            threads = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--mesh")) {
+            mesh_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--mesh-step")) {
+            mesh_step = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--hydrogens")) {
+            keep_h = true;
+        } else if (std.mem.eql(u8, args[i], "--water")) {
+            keep_water = true;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = !keep_water });
+    defer s.deinit();
+
+    var centers: std.ArrayList(zsurf.geom.Vec3) = .empty;
+    defer centers.deinit(allocator);
+    var radii: std.ArrayList(f64) = .empty;
+    defer radii.deinit(allocator);
+
+    for (0..s.atomCount()) |k| {
+        const e = s.atomElement(k);
+        var elem2: [2]u8 = .{ ' ', ' ' };
+        if (e.len >= 1) elem2[0] = e[0];
+        if (e.len >= 2) elem2[1] = e[1];
+        if (!keep_h and zsurf.ztopo.radii.isHydrogen(elem2)) continue;
+        const rad = zsurf.ztopo.radii.vdwRadius(elem2);
+        try centers.append(allocator, s.atomPos(k));
+        try radii.append(allocator, rad.radius);
+    }
+
+    var res = try zsurf.compute(allocator, centers.items, radii.items, probe, .{
+        .cell = cell,
+        .threads = threads,
+    });
+    defer res.deinit(allocator);
+
+    if (json) {
+        try out.print(
+            "{{\"file\":\"{s}\",\"atoms\":{d},\"probe\":{d:.2},\"ses_area\":{d:.4},\"ses_volume\":{d:.4},\"sas_area\":{d:.4},\"sas_volume\":{d:.4},\"convex_area\":{d:.4},\"toroidal_area\":{d:.4},\"reentrant_area\":{d:.4}}}\n",
+            .{
+                std.fs.path.basename(in_path),
+                centers.items.len,
+                probe,
+                res.area,
+                res.volume,
+                res.sas_area,
+                res.sas_volume,
+                res.convex_area,
+                res.toroidal_area,
+                res.reentrant_area,
+            },
+        );
+    } else {
+        try out.print(
+            "atoms={d} probe={d:.2} ses_area={d:.4} ses_volume={d:.4} sas_area={d:.4} sas_volume={d:.4} convex={d:.4} toroidal={d:.4} reentrant={d:.4}\n",
+            .{
+                centers.items.len,
+                probe,
+                res.area,
+                res.volume,
+                res.sas_area,
+                res.sas_volume,
+                res.convex_area,
+                res.toroidal_area,
+                res.reentrant_area,
+            },
+        );
+    }
+
+    if (mesh_path) |mp| {
+        var sk = try zsurf.skeleton.build(allocator, centers.items, radii.items, probe);
+        defer sk.deinit(allocator);
+        var fld = try zsurf.field.Field.init(allocator, &sk);
+        defer fld.deinit(allocator);
+        var m = try zsurf.mesh.buildWithOptions(allocator, &fld, probe, mesh_step, .{ .threads = threads });
+        defer m.deinit(allocator);
+        const file = try std.Io.Dir.cwd().createFile(io, mp, .{});
+        defer file.close(io);
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = file.writerStreaming(io, &fbuf);
+        try m.write(allocator, &fw.interface, zsurf.mesh.formatOf(mp));
+        try fw.interface.flush();
     }
 }
 

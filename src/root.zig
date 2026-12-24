@@ -12,7 +12,7 @@
 //! - `bcif`: Delegated BinaryCIF 0.3.x codec (`zbiokit_commons.io.bcif`)
 //!
 //! Single-source-of-truth library re-exports:
-//! - `sasa` (`zsasa`), `hyd` (`zhyd`), `pocket` (`zpocket`), `fixer` (`zfixer`), `chem` (`zchem`),
+//! - `sasa` (`zsasa`), `surf` (`zsurf`), `hyd` (`zhyd`), `pocket` (`zpocket`), `fixer` (`zfixer`), `chem` (`zchem`),
 //!   and optional `propka` (`zpropka`, when built with `-Dpropka=true`).
 
 const build_options = @import("zbiokit_options");
@@ -36,6 +36,7 @@ pub const prep = commons.prep;
 pub const bcif = commons.io.bcif;
 
 pub const sasa = @import("zsasa");
+pub const surf = @import("zsurf");
 pub const hyd = @import("zhyd");
 pub const pocket = @import("zpocket");
 pub const fixer = @import("zfixer");
@@ -53,4 +54,18 @@ test {
     _ = contact;
     _ = interface;
     _ = qc;
+}
+
+test "zsurf re-export computes 2-sphere SES" {
+    const std = @import("std");
+    const centers = [_]surf.geom.Vec3{
+        .{ 0.0, 0.0, 0.0 },
+        .{ 2.0, 0.0, 0.0 },
+    };
+    const radii = [_]f64{ 1.7, 1.7 };
+    var res = try surf.compute(std.testing.allocator, &centers, &radii, 1.4, .{});
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expect(std.math.isFinite(res.area) and res.area > 0.0);
+    try std.testing.expect(std.math.isFinite(res.volume) and res.volume > 0.0);
+    try std.testing.expect(res.sas_area >= res.area);
 }
