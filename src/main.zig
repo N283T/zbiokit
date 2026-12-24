@@ -19,7 +19,8 @@ const usage =
     \\
     \\Core Single-Parse Subcommands:
     \\  dssp       --input <file|dir> [--batch] [--json]
-    \\  align      --ref <file> --model <file> [--method kabsch|via|lol] [--superpose <out>] [--plddt-mask auto|on|off] [--all-atom] [--json]
+    \\  align      --ref <file> --model <file> [--method kabsch|via|lol] [--multichain|--rna|--dna] [--superpose <out>] [--plddt-mask auto|on|off] [--all-atom] [--json]
+    \\  ipsae      <structure> <pae.json|.npz> [--plddt <file.npz>] [--pae-cutoff 10.0] [--dist-cutoff 15.0] [--contact-cutoff 5.0] [--contacts-only] [--json]
     \\  geom       --input <file|dir> [--chain C] [--res-start N] [--res-end M] [--batch] [--summary] [--json]
     \\  contact    --input <file> [--mode atom|residue|interactions|clash] [--cutoff 4.5] [--scope inter_residue|inter_chain|all] [--with-h|--protonate] [--ph P] [--json]
     \\  clash      --input <file> [--cutoff 0.4] [--top 20] [--with-h|--protonate] [--ph P] [--json]
@@ -141,6 +142,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdDssp(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "align")) {
         try cmdAlign(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "ipsae")) {
+        try cmdIpsae(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "geom")) {
         try cmdGeom(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "contact")) {
@@ -258,6 +261,10 @@ fn cmdAlign(allocator: Allocator, io: std.Io, args: []const []const u8, out: *st
     var auto_mask: bool = true;
     var all_atom = false;
     var json = false;
+    var us_multichain = false;
+    var us_rna = false;
+    var us_dna = false;
+    var force_greedy = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--ref") or std.mem.eql(u8, args[i], "-r")) {
@@ -272,6 +279,14 @@ fn cmdAlign(allocator: Allocator, io: std.Io, args: []const []const u8, out: *st
             q_chain = try argVal(args, &i);
         } else if (std.mem.eql(u8, args[i], "--target-chain")) {
             t_chain = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--multichain")) {
+            us_multichain = true;
+        } else if (std.mem.eql(u8, args[i], "--rna")) {
+            us_rna = true;
+        } else if (std.mem.eql(u8, args[i], "--dna")) {
+            us_dna = true;
+        } else if (std.mem.eql(u8, args[i], "--greedy")) {
+            force_greedy = true;
         } else if (std.mem.eql(u8, args[i], "--plddt-mask")) {
             const mv = try argVal(args, &i);
             if (std.mem.eql(u8, mv, "on") or std.mem.eql(u8, mv, "true")) {
@@ -300,6 +315,91 @@ fn cmdAlign(allocator: Allocator, io: std.Io, args: []const []const u8, out: *st
     defer ref_s.deinit();
     var mod_s = try zbiokit.structure.parseFile(allocator, io, mp, .{ .skip_water = true });
     defer mod_s.deinit();
+
+    if (us_multichain or us_rna or us_dna) {
+        const mode: zbiokit.usalign.Mode = if (us_rna) .rna else if (us_dna) .dna else .multichain;
+        var ur = try zbiokit.usalign.alignMultichain(allocator, &ref_s, &mod_s, .{
+            .mode = mode,
+            .force_greedy = force_greedy,
+            .ref_chain = q_chain,
+            .model_chain = t_chain,
+        });
+        defer ur.deinit();
+
+        if (superpose_out) |sop| {
+            const f = try std.Io.Dir.cwd().createFile(io, sop, .{});
+            defer f.close(io);
+            var fbuf: [64 * 1024]u8 = undefined;
+            var fw = f.writerStreaming(io, &fbuf);
+            const as_cif = std.ascii.endsWithIgnoreCase(sop, ".cif") or std.ascii.endsWithIgnoreCase(sop, ".mmcif");
+            try zbiokit.via_align.writeSuperposed(&fw.interface, &ref_s, &mod_s, ur.transform, as_cif);
+            try fw.interface.flush();
+        }
+
+        if (json) {
+            try out.print("{{\"method\":\"usalign\",\"mode\":\"{s}\",\"is_nucleic\":{s},\"assignment\":\"{s}\",\"tm_score\":{d:.8},\"tm_score_model\":{d:.8},\"d0\":{d:.8},\"d0_model\":{d:.8},\"rmsd\":{d:.8},\"n_aligned\":{d},\"n_ref_res\":{d},\"n_model_res\":{d},\"n_ref_chains\":{d},\"n_model_chains\":{d},\"rotation\":[[{d:.8},{d:.8},{d:.8}],[{d:.8},{d:.8},{d:.8}],[{d:.8},{d:.8},{d:.8}]],\"translation\":[{d:.8},{d:.8},{d:.8}],\"chain_pairs\":[", .{
+                @tagName(mode),
+                if (ur.is_nucleic) "true" else "false",
+                ur.assignment_method.label(),
+                ur.tm_score,
+                ur.tm_score_model,
+                ur.d0,
+                ur.d0_model,
+                ur.rmsd,
+                ur.n_aligned,
+                ur.n_ref_res,
+                ur.n_model_res,
+                ur.n_ref_chains,
+                ur.n_model_chains,
+                ur.transform.rotation[0][0],
+                ur.transform.rotation[0][1],
+                ur.transform.rotation[0][2],
+                ur.transform.rotation[1][0],
+                ur.transform.rotation[1][1],
+                ur.transform.rotation[1][2],
+                ur.transform.rotation[2][0],
+                ur.transform.rotation[2][1],
+                ur.transform.rotation[2][2],
+                ur.transform.translation[0],
+                ur.transform.translation[1],
+                ur.transform.translation[2],
+            });
+            for (ur.chain_pairs, 0..) |cp, idx| {
+                if (idx > 0) try out.writeByte(',');
+                try out.print("{{\"ref_chain\":\"{s}\",\"model_chain\":\"{s}\",\"kind\":\"{s}\",\"ref_len\":{d},\"model_len\":{d},\"n_aligned\":{d},\"pair_tm_score\":{d:.8},\"pair_rmsd\":{d:.8}}}", .{
+                    cp.ref_chain_id,
+                    cp.model_chain_id,
+                    cp.kind.label(),
+                    cp.ref_len,
+                    cp.model_len,
+                    cp.n_aligned,
+                    cp.pair_tm_score,
+                    cp.pair_rmsd,
+                });
+            }
+            try out.writeAll("]}\n");
+        } else {
+            try out.print("method=usalign mode={s} nucleic={s} assign={s} tm_ref={d:.5} (d0={d:.4}) tm_model={d:.5} rmsd={d:.4} A aligned={d}/{d} chains={d}->{d}\n", .{
+                @tagName(mode),
+                if (ur.is_nucleic) "true" else "false",
+                ur.assignment_method.label(),
+                ur.tm_score,
+                ur.d0,
+                ur.tm_score_model,
+                ur.rmsd,
+                ur.n_aligned,
+                ur.n_ref_res,
+                ur.n_ref_chains,
+                ur.n_model_chains,
+            });
+            for (ur.chain_pairs) |cp| {
+                try out.print("  chain {s} <-> {s} ({s}) aligned={d} pair_tm={d:.5} pair_rmsd={d:.4} A\n", .{
+                    cp.ref_chain_id, cp.model_chain_id, cp.kind.label(), cp.n_aligned, cp.pair_tm_score, cp.pair_rmsd,
+                });
+            }
+        }
+        return;
+    }
 
     if (std.mem.eql(u8, method, "via")) {
         var r = try zbiokit.via_align.alignStructures(allocator, &ref_s, &mod_s, .{
@@ -1492,5 +1592,157 @@ fn cmdPka(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.
         try zpropka.json_output.writeJson(out, mc, std.fs.path.basename(in_path));
     } else {
         try zpropka.output.writeSummarySection(out, mc, "1A");
+    }
+}
+
+fn cmdIpsae(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var struct_path: ?[]const u8 = null;
+    var pae_path: ?[]const u8 = null;
+    var plddt_path: ?[]const u8 = null;
+    var opts: zbiokit.ipsae.Options = .{};
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--structure") or std.mem.eql(u8, args[i], "-s")) {
+            struct_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--pae") or std.mem.eql(u8, args[i], "-p")) {
+            pae_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--plddt")) {
+            plddt_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--pae-cutoff")) {
+            opts.pae_cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--dist-cutoff")) {
+            opts.dist_cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--contact-cutoff")) {
+            opts.contact_cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--contacts-only")) {
+            opts.all_pairs = false;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (struct_path == null) {
+            struct_path = args[i];
+        } else if (pae_path == null) {
+            pae_path = args[i];
+        }
+    }
+    const sp = struct_path orelse return error.MissingInput;
+    const pp = pae_path orelse return error.MissingPaeFile;
+
+    var res = try zbiokit.ipsae.scoreFiles(allocator, io, sp, pp, plddt_path, opts);
+    defer res.deinit();
+
+    if (json) {
+        try out.print("{{\"n_tokens\":{d},\"pae_dim\":{d},\"pae_cutoff\":{d:.4},\"dist_cutoff\":{d:.4},\"ipsae\":{d:.8},\"ipsae_d0dom\":{d:.8},\"ipsae_d0chn\":{d:.8},\"iptm_d0chn\":{d:.8},\"pdockq\":{d:.8},\"pdockq2\":{d:.8},\"lis\":{d:.8},\"ipsae2_max\":{d:.8},\"ipsae2_ligand_max\":", .{
+            res.n_tokens,
+            res.pae_dim,
+            opts.pae_cutoff,
+            opts.dist_cutoff,
+            res.ipsae,
+            res.ipsae_d0dom,
+            res.ipsae_d0chn,
+            res.iptm_d0chn,
+            res.pdockq,
+            res.pdockq2,
+            res.lis,
+            res.ipsae2_max,
+        });
+        if (res.ipsae2_ligand_max) |lv| {
+            try out.print("{d:.8}", .{lv});
+        } else {
+            try out.writeAll("null");
+        }
+        try out.writeAll(",\"v4_pairs\":[");
+        for (res.v4_pairs, 0..) |pm, idx| {
+            if (idx > 0) try out.writeByte(',');
+            try out.print("{{\"chain_a\":\"{s}\",\"chain_b\":\"{s}\",\"is_nucleic_pair\":{s},\"ipsae\":{d:.8},\"ipsae_ab\":{d:.8},\"ipsae_ba\":{d:.8},\"ipsae_d0dom\":{d:.8},\"ipsae_d0chn\":{d:.8},\"iptm_d0chn\":{d:.8},\"pdockq\":{d:.8},\"pdockq2\":{d:.8},\"lis\":{d:.8},\"lis_max\":{d:.8},\"n0chn\":{d},\"n0dom\":{d},\"n0res\":{d},\"d0res\":{d:.8},\"valid_pairs\":{d},\"dist_valid_pairs\":{d}}}", .{
+                pm.chain_a_name,
+                pm.chain_b_name,
+                if (pm.is_nucleic_pair) "true" else "false",
+                pm.ipsae,
+                pm.ipsae_ab,
+                pm.ipsae_ba,
+                pm.ipsae_d0dom,
+                pm.ipsae_d0chn,
+                pm.iptm_d0chn,
+                pm.pdockq,
+                pm.pdockq2,
+                pm.lis,
+                pm.lis_max,
+                pm.n0chn,
+                pm.n0dom,
+                pm.n0res,
+                pm.d0res,
+                pm.valid_pairs,
+                pm.dist_valid_pairs,
+            });
+        }
+        try out.writeAll("],\"v2_pairs\":[");
+        for (res.v2_pairs, 0..) |pm, idx| {
+            if (idx > 0) try out.writeByte(',');
+            try out.print("{{\"chain1\":\"{s}\",\"chain2\":\"{s}\",\"type1\":\"{s}\",\"type2\":\"{s}\",\"ipsae\":{d:.8},\"ipsae12\":{d:.8},\"ipsae21\":{d:.8},\"source\":\"{s}\",\"n0_12\":{d},\"n0_21\":{d},\"d0_12\":{d:.8},\"d0_21\":{d:.8},\"cutoff12_applied\":{s},\"cutoff21_applied\":{s},\"in_contact\":{s}}}", .{
+                pm.chain1_name,
+                pm.chain2_name,
+                pm.type1.label(),
+                pm.type2.label(),
+                pm.ipsae,
+                pm.ipsae12,
+                pm.ipsae21,
+                if (pm.source_is_12) "ipsae12" else "ipsae21",
+                pm.n0_12,
+                pm.n0_21,
+                pm.d0_12,
+                pm.d0_21,
+                if (pm.cutoff12_applied) "true" else "false",
+                if (pm.cutoff21_applied) "true" else "false",
+                if (pm.in_contact) "true" else "false",
+            });
+        }
+        try out.writeAll("]}\n");
+    } else {
+        try out.print("tokens={d} pae_cut={d:.1} dist_cut={d:.1} ipsae={d:.6} d0dom={d:.6} d0chn={d:.6} iptm_d0chn={d:.6} pDockQ={d:.4} pDockQ2={d:.4} LIS={d:.4}", .{
+            res.n_tokens,
+            opts.pae_cutoff,
+            opts.dist_cutoff,
+            res.ipsae,
+            res.ipsae_d0dom,
+            res.ipsae_d0chn,
+            res.iptm_d0chn,
+            res.pdockq,
+            res.pdockq2,
+            res.lis,
+        });
+        if (res.ipsae2_ligand_max) |lv| try out.print(" ipsae2_lig={d:.6}", .{lv});
+        try out.writeByte('\n');
+        for (res.v4_pairs) |pm| {
+            try out.print("  [v4] {s}-{s} nuc={s} ipsae={d:.6} (ab={d:.6}, ba={d:.6}) dom={d:.6} chn={d:.6} iptm={d:.6} pDQ={d:.4} pDQ2={d:.4} LIS={d:.4}\n", .{
+                pm.chain_a_name,
+                pm.chain_b_name,
+                if (pm.is_nucleic_pair) "true" else "false",
+                pm.ipsae,
+                pm.ipsae_ab,
+                pm.ipsae_ba,
+                pm.ipsae_d0dom,
+                pm.ipsae_d0chn,
+                pm.iptm_d0chn,
+                pm.pdockq,
+                pm.pdockq2,
+                pm.lis,
+            });
+        }
+        for (res.v2_pairs) |pm| {
+            try out.print("  [v2] {s}({s})-{s}({s}) ipsae2={d:.6} (12={d:.6} d0={d:.2} cut={s}, 21={d:.6} d0={d:.2} cut={s})\n", .{
+                pm.chain1_name,
+                pm.type1.label(),
+                pm.chain2_name,
+                pm.type2.label(),
+                pm.ipsae,
+                pm.ipsae12,
+                pm.d0_12,
+                if (pm.cutoff12_applied) "on" else "none",
+                pm.ipsae21,
+                pm.d0_21,
+                if (pm.cutoff21_applied) "on" else "none",
+            });
+        }
     }
 }

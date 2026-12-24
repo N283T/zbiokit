@@ -4,6 +4,8 @@
 //! - `structure`: Single-parse residue-indexed SoA reader for PDB/mmCIF/BinaryCIF (+ gz/zst/lz4)
 //! - `dssp`: 8-state DSSP + PPII secondary structure and Kabsch-Sander H-bond energies
 //! - `align`: Kabsch RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, DockQ v2
+//! - `usalign`: US-align / MM-align multi-chain & RNA/DNA alignment (Hungarian assignment)
+//! - `ipsae`: Standalone Dunbrack `ipSAE` (v4) & `ipSAE2` (incl. ligand mode), `pDockQ`, `pDockQ2`, `LIS`
 //! - `geom`: φ/ψ/ω, χ1–χ4, Ramachandran, cis-peptides, Engh-Huber bond/angle z-scores, Cα chirality
 //! - `contact`: Spatial-grid atom/residue contacts, H-bonds, salt bridges, π-stacking, hydrophobic, metal, clashscore
 //! - `clash`: MolProbity-style all-atom steric clashscore (1-2/1-3/1-4 & H-bond exclusions, optional `zhyd`)
@@ -26,6 +28,8 @@ pub const has_propka = build_options.propka;
 pub const structure = @import("structure.zig");
 pub const dssp = @import("dssp.zig");
 pub const align_mod = @import("align.zig");
+pub const usalign = @import("usalign.zig");
+pub const ipsae = @import("ipsae.zig");
 pub const via_align = @import("via_align.zig");
 pub const lol_align = @import("lol_align.zig");
 pub const rama8000 = @import("rama8000.zig");
@@ -51,6 +55,8 @@ test {
     _ = structure;
     _ = dssp;
     _ = align_mod;
+    _ = usalign;
+    _ = ipsae;
     _ = via_align;
     _ = lol_align;
     _ = rama8000;

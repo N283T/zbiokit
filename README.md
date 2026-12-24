@@ -6,9 +6,9 @@ Unified downstream biomolecular structural analysis, quality-control, and struct
 
 `zbiokit` ties together the 3-tier ZBioKit stack without temporary files:
 - **Foundation (`zbiokit-commons`)**: single-pass SIMD mmCIF / BinaryCIF / PDB parsing with transparent `.gz` / `.zst` / `.lz4` decompression, Lean 4-verified uniform spatial grid (`spatial.Grid`), LPT multi-threaded scheduling, Apache Parquet writer, and biological assembly preparation (`prep`).
-- **Core single-parse modules** (operating directly on `zbiokit.structure.Structure`): `dssp`, `align` (`align_mod`), `via_align`, `lol_align`, `rama8000`, `geom`, `contact`, `interface`, and `qc`.
+- **Core single-parse modules** (operating directly on `zbiokit.structure.Structure`): `dssp`, `align` (`align_mod`), `usalign`, `ipsae`, `via_align`, `lol_align`, `rama8000`, `geom`, `contact`, `interface`, and `qc`.
 - **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zsurf` (solvent-excluded surface area, volume, and mesh), `zhyd` (also powers in-memory `--with-h`/`--protonate`), `zpocket`, `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
-- **Clean-room & formal verification**: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for MIT/Apache-2.0/CC BY 4.0 provenance (zero GPL code copied) and `proofs/LolAlignBounds.lean` for the pure Lean 4 proof of LoL-align fixed-point distance-pair scoring bounds and branch-and-bound pruning soundness.
+- **Clean-room & formal verification**: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for MIT/Apache-2.0/CC BY 4.0 provenance (zero GPL code copied), `proofs/LolAlignBounds.lean` for LoL-align pruning soundness, and `proofs/UsAlignIpsaeBounds.lean` for US-align/`ipSAE` bounds and chain-permutation invariance (pure Lean 4, zero Mathlib, zero `sorry`).
 
 ## Build
 
@@ -16,6 +16,7 @@ Requires Zig 0.17.1 (`build.zig.zon` fetches the pinned public dependencies auto
 
 ```bash
 lean proofs/LolAlignBounds.lean
+lean proofs/UsAlignIpsaeBounds.lean
 zig fmt --check src/ build.zig
 zig build test --summary all
 zig build -Dtarget=x86_64-linux-gnu
@@ -33,7 +34,8 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 | Subcommand | Description |
 | --- | --- |
 | `zbiokit dssp` | 8-state DSSP (`H,G,I,E,B,T,S,C`) + PPII (`P`) & Kabsch-Sander H-bond energies (`--batch`, `--json`) |
-| `zbiokit align` | Kabsch Cα/backbone/all-atom RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, DockQ v2, plus `--method via` (clean-room VIA-align w/ built-in DSSP, Viterbi pLDDT mask, Dali Z-score, `--superpose`) & `--method lol` (clean-room LoL-align w/ Lean 4-verified pruning & posterior MEA) |
+| `zbiokit align` | Kabsch Cα/backbone/all-atom RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, DockQ v2, `--multichain`/`--rna`/`--dna` (US-align/MM-align w/ Hungarian chain assignment & Zhang et al. 2022 `d0(L)`), `--method via` (clean-room VIA-align), & `--method lol` (clean-room LoL-align) |
+| `zbiokit ipsae` | Standalone Dunbrack `ipSAE` (v4: `d0res`, `d0dom`, `d0chn`, `ipTM_d0chn`, `pDockQ`, `pDockQ2`, `LIS`) & `ipSAE2` (incl. ligand mode: fixed `d0 = 2.0 Å`, no PAE cutoff) from AF2/AF3 `.json` or Boltz-1/2 `.npz` |
 | `zbiokit geom` | φ/ψ/ω, χ1–χ4, smooth Top8000 `rama8000` 2°×2° Ramachandran (6 classes: general, Ile/Val, Gly, trans-Pro, pre-Pro, cis-Pro; CC BY 4.0), cis-peptides, Engh-Huber bond/angle z-scores, Cα chirality (`--chain`, `--res-start`, `--res-end`, `--batch`, `--json`) |
 | `zbiokit contact` | Spatial-grid atom/residue contacts, H-bonds, salt bridges, π-stacking, hydrophobic contacts, metal coordination, MolProbity-style clashscore (`overlap >= 0.4 Å`), and optional `--with-h`/`--protonate` (in-memory `zhyd`, D-H…A geometry & H-bond clash allowance) |
 | `zbiokit interface` | Total SASA & inter-chain BSA (via `zsasa`), interface residues/contacts, and inter-chain interactions (`--with-h`/`--protonate`, `--ph`) |
@@ -150,4 +152,8 @@ Zero temp files; serializes `Structure` to memory, runs `zhyd.run.processSourceT
 - **Default vs `--with-h` contact mode**: default `contact`/`qc` uses heavy-atom donor/acceptor distance (`<= 3.5 Å`) and vdW overlaps (`>= 0.4 Å`) for speed; pass `--with-h` / `--protonate` to invoke in-memory `zhyd` explicit-hydrogen geometry.
 - **Altloc policy**: `Structure` keeps the first-seen conformer per atom name rather than selecting highest occupancy.
 - **DockQ v2**: evaluates the first two polymer chains (receptor = longer chain, ligand = shorter chain) without multi-chain Hungarian permutation matching.
+- **US-align / MM-align & `ipSAE` / `ipSAE2` (v0.3.0)**:
+  - **Asymmetric PAE**: PAE matrices are asymmetric across chains and entity types; `ipSAE` v4 reports both directional (`ab`, `ba`) and `max` values, while `ipSAE2` uses the higher-ranked entity (`prot > nuc > lig > ion`) as the aligned reference frame for mixed pairs.
+  - **Ligand `d0 = 2.0 Å` comparability**: `ipSAE2` ligand/ion mode uses a fixed `d0 = 2.0 Å` with **no PAE cutoff** across all ligand heavy atoms, so ligand `ipSAE2` thresholds are not directly comparable to protein–protein `ipSAE` thresholds.
+  - **Large-oligomer chain assignment**: exact `O(n^3)` Hungarian (Kuhn-Munkres) assignment switches to a greedy heuristic above `max_hungarian_chains = 64` (or when `--greedy` is passed), and highly symmetric oligomers can yield degenerate equivalent chain assignments.
 - **PROPKA license boundary**: `zbiokit pka` is gated behind `-Dpropka=true` (off by default) to isolate `zpropka`'s LGPL-2.1 license.

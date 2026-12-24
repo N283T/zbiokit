@@ -1,6 +1,6 @@
 .{
     .name = .zbiokit,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0xc0fa4d29e874b668,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
