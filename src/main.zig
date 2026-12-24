@@ -22,6 +22,8 @@ const usage =
     \\  align      --ref <file> --model <file> [--method kabsch|via|lol] [--superpose <out>] [--plddt-mask auto|on|off] [--all-atom] [--json]
     \\  geom       --input <file|dir> [--chain C] [--res-start N] [--res-end M] [--batch] [--summary] [--json]
     \\  contact    --input <file> [--mode atom|residue|interactions|clash] [--cutoff 4.5] [--scope inter_residue|inter_chain|all] [--with-h|--protonate] [--ph P] [--json]
+    \\  clash      --input <file> [--cutoff 0.4] [--top 20] [--with-h|--protonate] [--ph P] [--json]
+    \\  rotamer    --input <file> [--chain C] [--outliers-only] [--json]
     \\  interface  --input <file> [--points 100] [--probe 1.4] [--with-h|--protonate] [--ph P] [--json]
     \\  qc         --input <file|dir> [--ref <file>] [--out <file>] [--format jsonl|csv|parquet] [--threads N] [--points 100] [--with-h|--protonate] [--ph P]
     \\
@@ -143,6 +145,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdGeom(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "contact")) {
         try cmdContact(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "clash")) {
+        try cmdClash(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "rotamer")) {
+        try cmdRotamer(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "interface")) {
         try cmdInterface(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "qc")) {
@@ -581,6 +587,220 @@ fn cmdContact(allocator: Allocator, io: std.Io, args: []const []const u8, out: *
             try out.print("{{\"mode\":\"interactions\",\"with_h\":{s},\"hbonds\":{d},\"salt_bridges\":{d},\"pi_stacking\":{d},\"hydrophobic\":{d},\"metal_coord\":{d}}}\n", .{ if (with_h) "true" else "false", c.hbonds, c.salt_bridges, c.pi_stacking, c.hydrophobic, c.metal_coord });
         } else {
             try out.print("hbonds={d} salt_bridges={d} pi_stacking={d} hydrophobic={d} metal_coord={d} (with_h={s})\n", .{ c.hbonds, c.salt_bridges, c.pi_stacking, c.hydrophobic, c.metal_coord, if (with_h) "true" else "false" });
+        }
+    }
+}
+
+fn cmdClash(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var cutoff: f64 = 0.4;
+    var top_k: usize = 20;
+    var with_h = false;
+    var ph: ?f32 = null;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--cutoff")) {
+            cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--top")) {
+            top_k = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, args[i], "--with-h") or std.mem.eql(u8, args[i], "--protonate")) {
+            with_h = true;
+        } else if (std.mem.eql(u8, args[i], "--ph")) {
+            ph = try std.fmt.parseFloat(f32, try argVal(args, &i));
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+
+    var eval_s: *const zbiokit.structure.Structure = &s;
+    var hs_opt: ?zbiokit.structure.Structure = null;
+    defer if (hs_opt) |*hs| hs.deinit();
+    var has_h = false;
+    if (with_h) {
+        hs_opt = try zbiokit.contact.protonateInMemory(allocator, &s, ph, true);
+        eval_s = &hs_opt.?;
+        has_h = true;
+    } else {
+        for (0..s.atomCount()) |ai| {
+            if (zbiokit.structure.isHydrogenElement(s.atomElement(ai))) {
+                has_h = true;
+                break;
+            }
+        }
+    }
+
+    var rep = try zbiokit.clash.evaluate(allocator, eval_s, .{
+        .overlap_cutoff = cutoff,
+        .with_h = with_h,
+        .ph = ph,
+    }, has_h);
+    defer rep.deinit();
+
+    const show = @min(top_k, rep.clashes.len);
+    if (json) {
+        try out.print(
+            "{{\"file\":\"{s}\",\"with_h\":{s},\"cutoff\":{d:.2},\"n_atoms_eval\":{d},\"n_heavy_atoms\":{d},\"n_h_atoms\":{d},\"n_clashes\":{d},\"clashscore\":{d:.4},\"worst_overlap\":{d:.4},\"n_excluded_bonded\":{d},\"n_hbond_exempt\":{d},\"clashes\":[",
+            .{
+                std.fs.path.basename(in_path),
+                if (rep.with_h) "true" else "false",
+                rep.overlap_cutoff,
+                rep.n_atoms_eval,
+                rep.n_heavy_atoms,
+                rep.n_h_atoms,
+                rep.clashes.len,
+                rep.clashscore,
+                rep.worst_overlap,
+                rep.n_excluded_bonded,
+                rep.n_hbond_exempt,
+            },
+        );
+        for (rep.clashes[0..show], 0..) |cl, idx| {
+            if (idx > 0) try out.writeByte(',');
+            try out.print(
+                "{{\"chain_a\":\"{s}\",\"seq_a\":{d},\"comp_a\":\"{s}\",\"atom_a\":\"{s}\",\"elem_a\":\"{s}\",\"chain_b\":\"{s}\",\"seq_b\":{d},\"comp_b\":\"{s}\",\"atom_b\":\"{s}\",\"elem_b\":\"{s}\",\"distance\":{d:.4},\"vdw_sum\":{d:.4},\"overlap\":{d:.4}}}",
+                .{
+                    eval_s.resChainId(cl.res_a),
+                    eval_s.res_seq_id[cl.res_a],
+                    eval_s.resCompId(cl.res_a),
+                    eval_s.atomName(cl.atom_a),
+                    eval_s.atomElement(cl.atom_a),
+                    eval_s.resChainId(cl.res_b),
+                    eval_s.res_seq_id[cl.res_b],
+                    eval_s.resCompId(cl.res_b),
+                    eval_s.atomName(cl.atom_b),
+                    eval_s.atomElement(cl.atom_b),
+                    cl.distance,
+                    cl.vdw_sum,
+                    cl.overlap,
+                },
+            );
+        }
+        try out.writeAll("]}\n");
+    } else {
+        try out.print(
+            "{s}: clashes={d} n_atoms={d} (heavy={d}, h={d}) clashscore={d:.2} worst_overlap={d:.3} A (with_h={s}, bonded_excl={d}, hbond_exempt={d})\n",
+            .{
+                std.fs.path.basename(in_path),
+                rep.clashes.len,
+                rep.n_atoms_eval,
+                rep.n_heavy_atoms,
+                rep.n_h_atoms,
+                rep.clashscore,
+                rep.worst_overlap,
+                if (rep.with_h) "true" else "false",
+                rep.n_excluded_bonded,
+                rep.n_hbond_exempt,
+            },
+        );
+        for (rep.clashes[0..show]) |cl| {
+            try out.print(
+                "  {s}:{s}{d}.{s} -- {s}:{s}{d}.{s}  d={d:.3} A  vdw={d:.2} A  overlap={d:.3} A\n",
+                .{
+                    eval_s.resChainId(cl.res_a),
+                    eval_s.resCompId(cl.res_a),
+                    eval_s.res_seq_id[cl.res_a],
+                    eval_s.atomName(cl.atom_a),
+                    eval_s.resChainId(cl.res_b),
+                    eval_s.resCompId(cl.res_b),
+                    eval_s.res_seq_id[cl.res_b],
+                    eval_s.atomName(cl.atom_b),
+                    cl.distance,
+                    cl.vdw_sum,
+                    cl.overlap,
+                },
+            );
+        }
+    }
+}
+
+fn cmdRotamer(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var chain: ?[]const u8 = null;
+    var outliers_only = false;
+    var json = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--chain")) {
+            chain = try argVal(args, &i);
+        } else if (std.mem.eql(u8, args[i], "--outliers-only")) {
+            outliers_only = true;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json = true;
+        } else if (input == null) {
+            input = args[i];
+        }
+    }
+    const in_path = input orelse return error.MissingInput;
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    var r = try zbiokit.rotamer.calculate(allocator, &s, .{ .chain = chain });
+    defer r.deinit();
+
+    if (json) {
+        try out.print(
+            "{{\"file\":\"{s}\",\"n_evaluated\":{d},\"n_favored\":{d},\"n_allowed\":{d},\"n_outlier\":{d},\"favored_pct\":{d:.2},\"allowed_pct\":{d:.2},\"outlier_pct\":{d:.2},\"residues\":[",
+            .{
+                std.fs.path.basename(in_path),
+                r.summary.n_evaluated,
+                r.summary.n_favored,
+                r.summary.n_allowed,
+                r.summary.n_outlier,
+                r.summary.favoredPct(),
+                r.summary.allowedPct(),
+                r.summary.outlierPct(),
+            },
+        );
+        var first = true;
+        for (r.residues) |rr| {
+            if (rr.region == .na) continue;
+            if (outliers_only and rr.region != .outlier) continue;
+            if (!first) try out.writeByte(',');
+            first = false;
+            try out.print(
+                "{{\"chain\":\"{s}\",\"seq\":{d},\"comp\":\"{s}\",\"region\":\"{s}\",\"mode\":\"{s}\"",
+                .{ s.chainName(rr.chain_idx), rr.seq_id, rr.comp_id, @tagName(rr.region), rr.nearest_mode },
+            );
+            if (rr.chi1) |v| try out.print(",\"chi1\":{d:.2}", .{v}) else try out.writeAll(",\"chi1\":null");
+            if (rr.chi2) |v| try out.print(",\"chi2\":{d:.2}", .{v}) else try out.writeAll(",\"chi2\":null");
+            if (rr.distance_sd) |v| try out.print(",\"distance_sd\":{d:.3}", .{v}) else try out.writeAll(",\"distance_sd\":null");
+            try out.writeByte('}');
+        }
+        try out.writeAll("]}\n");
+    } else {
+        try out.print(
+            "{s}: eval={d} favored={d} ({d:.1}%) allowed={d} ({d:.1}%) outlier={d} ({d:.1}%)\n",
+            .{
+                std.fs.path.basename(in_path),
+                r.summary.n_evaluated,
+                r.summary.n_favored,
+                r.summary.favoredPct(),
+                r.summary.n_allowed,
+                r.summary.allowedPct(),
+                r.summary.n_outlier,
+                r.summary.outlierPct(),
+            },
+        );
+        if (outliers_only) {
+            for (r.residues) |rr| {
+                if (rr.region != .outlier) continue;
+                try out.print("  OUTLIER {s}:{s}{d} mode={s} sd={d:.2}\n", .{
+                    s.chainName(rr.chain_idx),
+                    rr.comp_id,
+                    rr.seq_id,
+                    rr.nearest_mode,
+                    rr.distance_sd orelse 0.0,
+                });
+            }
         }
     }
 }

@@ -6,6 +6,8 @@
 //! - `align`: Kabsch RMSD, TM-score, GDT_TS/HA, lDDT-Cα/all-atom, DockQ v2
 //! - `geom`: φ/ψ/ω, χ1–χ4, Ramachandran, cis-peptides, Engh-Huber bond/angle z-scores, Cα chirality
 //! - `contact`: Spatial-grid atom/residue contacts, H-bonds, salt bridges, π-stacking, hydrophobic, metal, clashscore
+//! - `clash`: MolProbity-style all-atom steric clashscore (1-2/1-3/1-4 & H-bond exclusions, optional `zhyd`)
+//! - `rotamer`: Clean-room Lovell/Top8000-style χ1/χ2 rotamer validation & MolProbity composite quality index
 //! - `interface`: BSA (via `zsasa`) and inter-chain interaction summary
 //! - `qc`: Single-parse LPT multi-threaded batch QC hub (JSONL/CSV/Parquet)
 //! - `prep`: Delegated biological assembly / cleaning pipeline (`zbiokit_commons.prep`)
@@ -29,6 +31,8 @@ pub const lol_align = @import("lol_align.zig");
 pub const rama8000 = @import("rama8000.zig");
 pub const geom = @import("geom.zig");
 pub const contact = @import("contact.zig");
+pub const clash = @import("clash.zig");
+pub const rotamer = @import("rotamer.zig");
 pub const interface = @import("interface.zig");
 pub const qc = @import("qc.zig");
 
@@ -52,6 +56,8 @@ test {
     _ = rama8000;
     _ = geom;
     _ = contact;
+    _ = clash;
+    _ = rotamer;
     _ = interface;
     _ = qc;
 }

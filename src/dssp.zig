@@ -789,9 +789,7 @@ pub fn calculate(allocator: Allocator, s: *const Structure, config: Config) !Res
         if (i > 0 and i + 2 < n and noChainBreak(residues, i - 1, i + 2)) {
             res.alpha = dihedralAngle(residues[i - 1].ca, res.ca, residues[i + 1].ca, residues[i + 2].ca);
         }
-        if (i >= 2 and i + 2 < n and noChainBreak(residues, i - 2, i + 2) and
-            residues[i - 2].seq_id + 4 == residues[i + 2].seq_id)
-        {
+        if (i >= 2 and i + 2 < n and noChainBreak(residues, i - 2, i + 2)) {
             res.kappa = kappaAngle(residues[i - 2].ca, res.ca, residues[i + 2].ca);
         }
     }
@@ -878,4 +876,41 @@ test "dssp assigns alpha helix on ideal poly-ALA helix" {
     defer res.deinit();
     try std.testing.expectEqual(@as(u32, 12), res.stats.total_residues);
     try std.testing.expect(res.stats.getCount(.alpha_helix) >= 6);
+}
+
+test "dssp computes kappa bend across non-consecutive auth_seq_id when backbone is continuous" {
+    // 5 residues with a homology numbering jump (34 -> 37) but continuous < 2.5 A peptide bonds
+    // and a sharp > 70 deg CA virtual bend at residue 3 (index 2).
+    const pdb =
+        \\ATOM      1  N   ALA A  32      -4.000   0.000   0.000  1.00 20.00           N
+        \\ATOM      2  CA  ALA A  32      -3.800   0.000   0.000  1.00 20.00           C
+        \\ATOM      3  C   ALA A  32      -3.000   0.000   0.000  1.00 20.00           C
+        \\ATOM      4  O   ALA A  32      -3.000   1.200   0.000  1.00 20.00           O
+        \\ATOM      5  N   ALA A  33      -2.000   0.000   0.000  1.00 20.00           N
+        \\ATOM      6  CA  ALA A  33      -1.800   0.000   0.000  1.00 20.00           C
+        \\ATOM      7  C   ALA A  33      -1.000   0.000   0.000  1.00 20.00           C
+        \\ATOM      8  O   ALA A  33      -1.000   1.200   0.000  1.00 20.00           O
+        \\ATOM      9  N   GLY A  34      -0.200   0.000   0.000  1.00 20.00           N
+        \\ATOM     10  CA  GLY A  34       0.000   0.000   0.000  1.00 20.00           C
+        \\ATOM     11  C   GLY A  34       0.000   0.800   0.000  1.00 20.00           C
+        \\ATOM     12  O   GLY A  34       1.200   0.800   0.000  1.00 20.00           O
+        \\ATOM     13  N   SER A  37       0.000   1.800   0.000  1.00 20.00           N
+        \\ATOM     14  CA  SER A  37       0.000   2.000   0.000  1.00 20.00           C
+        \\ATOM     15  C   SER A  37       0.000   2.800   0.000  1.00 20.00           C
+        \\ATOM     16  O   SER A  37       1.200   2.800   0.000  1.00 20.00           O
+        \\ATOM     17  N   TYR A  38       0.000   3.800   0.000  1.00 20.00           N
+        \\ATOM     18  CA  TYR A  38       0.000   4.000   0.000  1.00 20.00           C
+        \\ATOM     19  C   TYR A  38       0.000   4.800   0.000  1.00 20.00           C
+        \\ATOM     20  O   TYR A  38       1.200   4.800   0.000  1.00 20.00           O
+        \\END
+        \\
+    ;
+    var s = try structure_mod.parseBytes(std.testing.allocator, "jump.pdb", pdb, .{});
+    defer s.deinit();
+    var res = try calculate(std.testing.allocator, &s, .{});
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u32, 5), res.stats.total_residues);
+    try std.testing.expect(res.residues[2].kappa != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 90.0), res.residues[2].kappa.?, 0.1);
+    try std.testing.expect(res.residues[2].bend);
 }

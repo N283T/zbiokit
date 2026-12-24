@@ -336,12 +336,22 @@ pub const Structure = struct {
         for (0..self.atomCount()) |i| {
             const r = self.atom_res[i];
             const rec = if (self.atom_is_hetatm[i]) "HETATM" else "ATOM  ";
-            const serial_mod: i32 = @mod(self.serial[i], 100000);
-            const name = self.atomName(i);
+            const serial_mod: u32 = @intCast(@mod(self.serial[i], 100000));
+            const raw_name = self.atomName(i);
+            const name = if (raw_name.len >= 2 and ((raw_name[0] == '"' and raw_name[raw_name.len - 1] == '"') or (raw_name[0] == '\'' and raw_name[raw_name.len - 1] == '\'')))
+                raw_name[1 .. raw_name.len - 1]
+            else
+                raw_name;
             const comp = self.resCompId(r);
             const ch = self.resAuthChainId(r);
             const ch_byte: u8 = if (ch.len > 0) ch[0] else 'A';
             const res_seq: i32 = std.math.clamp(self.res_seq_id[r], -999, 9999);
+            var res_seq_field: [4]u8 = undefined;
+            if (res_seq >= 0) {
+                _ = std.fmt.bufPrint(&res_seq_field, "{d:>4}", .{@as(u32, @intCast(res_seq))}) catch unreachable;
+            } else {
+                _ = std.fmt.bufPrint(&res_seq_field, "{d:>4}", .{res_seq}) catch unreachable;
+            }
             const ins: u8 = if (self.res_ins_code[r] != 0) self.res_ins_code[r] else ' ';
             const elem = self.atomElement(i);
             var name_field: [4]u8 = .{ ' ', ' ', ' ', ' ' };
@@ -368,14 +378,14 @@ pub const Structure = struct {
                 elem_field[1] = std.ascii.toUpper(elem[0]);
             }
             try w.print(
-                "{s}{d:>5} {s} {s} {c}{d:>4}{c}   {d:>8.3}{d:>8.3}{d:>8.3}{d:>6.2}{d:>6.2}          {s}\n",
+                "{s}{d:>5} {s} {s} {c}{s}{c}   {d:>8.3}{d:>8.3}{d:>8.3}{d:>6.2}{d:>6.2}          {s}\n",
                 .{
                     rec,
                     serial_mod,
                     name_field,
                     comp_field,
                     ch_byte,
-                    res_seq,
+                    res_seq_field,
                     ins,
                     self.x[i],
                     self.y[i],
@@ -1098,4 +1108,25 @@ test "parsePdb builds residue-indexed SoA and round-trips to PDB" {
     defer s2.deinit();
     try std.testing.expectEqual(s.atomCount(), s2.atomCount());
     try std.testing.expectEqual(s.residueCount(), s2.residueCount());
+}
+
+test "toPdbBytes never emits '+' sign for large serial or res_seq" {
+    const pdb =
+        \\ATOM   9369  CA  ALA A1514      16.061   3.037  -6.336  1.00 37.28           C
+        \\ATOM  12345  CA  GLY A-123       1.000   2.000   3.000  1.00 20.00           C
+        \\END
+        \\
+    ;
+    var s = try parseBytes(std.testing.allocator, "big.pdb", pdb, .{});
+    defer s.deinit();
+    const out = try s.toPdbBytes(std.testing.allocator);
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, '+') == null);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    const l1 = lines.next().?;
+    const l2 = lines.next().?;
+    try std.testing.expectEqual(@as(usize, 78), l1.len);
+    try std.testing.expectEqual(@as(usize, 78), l2.len);
+    try std.testing.expect(std.mem.startsWith(u8, l1, "ATOM   9369  CA  ALA A1514   "));
+    try std.testing.expect(std.mem.startsWith(u8, l2, "ATOM  12345  CA  GLY A-123   "));
 }
