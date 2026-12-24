@@ -1,5 +1,7 @@
 # zbiokit
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595738.svg)](https://doi.org/10.5281/zenodo.25595738)
+
 Unified downstream biomolecular structural analysis, quality-control, and structure-preparation CLI + fine-grained Zig 0.17.1 library.
 
 `zbiokit` ties together the 3-tier ZBioKit stack without temporary files:
