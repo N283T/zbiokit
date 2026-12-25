@@ -42,7 +42,8 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 | `zbiokit qc` | Single-parse LPT multi-threaded batch QC hub emitting `jsonl`, `csv`, or Snappy-compressed Apache `parquet` (with optional `--ref` alignment & DockQ v2, `--with-h`/`--protonate`) |
 | `zbiokit prep` | Biological assembly expansion & cleaning (delegates to `zbiokit_commons.prep`) |
 | `zbiokit bcif` | BinaryCIF 0.3.x `encode`/`decode` (delegates to `zbiokit_commons.io.bcif`) |
-| `zbiokit sasa` / `surf` / `hyd` / `pocket` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zsurf`, `zhyd`, `zpocket`, `zfixer`, and `zpropka` |
+| `zbiokit pocket` | Library-linked `zpocket` v0.2 multi-detector pocket detection via zero-copy `StructureView` (`--method` across 11 detectors incl. `alpha_sphere`, `castp`, `topofield`, `consensus`, `--scorer auto`/calibrated/physics, `--tunnels`, `--json`/`--jsonl`/`--csv`/`--parquet`/`--cif`/`--bcif`, `--export-vina`/`--export-boltz`/`--export-mvsj`) |
+| `zbiokit sasa` / `surf` / `hyd` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zsurf`, `zhyd`, `zfixer`, and `zpropka` |
 
 ## Oracle Verification (Apple M5 Ultra, Zig 0.17.1 ReleaseFast)
 

@@ -39,6 +39,7 @@ pub const clash = @import("clash.zig");
 pub const rotamer = @import("rotamer.zig");
 pub const interface = @import("interface.zig");
 pub const qc = @import("qc.zig");
+pub const pocket_view = @import("pocket_view.zig");
 
 pub const prep = commons.prep;
 pub const bcif = commons.io.bcif;
@@ -66,6 +67,7 @@ test {
     _ = rotamer;
     _ = interface;
     _ = qc;
+    _ = pocket_view;
 }
 
 test "zsurf re-export computes 2-sphere SES" {
