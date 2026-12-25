@@ -17,8 +17,8 @@
             .hash = "zhyd-0.6.0-1dfSSTL-FwBvFHnsTXHYhLpUdkX2KvksNz0bZ_SIh3op",
         },
         .zpocket = .{
-            .url = "git+https://github.com/N283T/zpocket.git#ac8c950051d2e0359af663cf207ba6fa9423e47d",
-            .hash = "zpocket-0.0.1-Affp7vPTDAAG7eFNSnLP3kMJaH06EjtJu6_XTHplXUna",
+            .url = "git+https://github.com/N283T/zpocket.git#bbda460e0b2e31c69ee74b2fcce195794cc5456f",
+            .hash = "zpocket-0.2.0-Affp7lukDQBnQPwMN0i-_6aIvel8WYXm-KRdDv3btQsU",
         },
         .zfixer = .{
             .url = "git+https://github.com/N283T/zfixer.git#a7e7f1c32362b1bedbaae3182203a5b37fd067a9",
@@ -29,8 +29,8 @@
             .hash = "zchem-0.3.0-QmKyIrjPyACnt-6fJaWoSnxYq7zIU-x2c9N2AHQzXHFW",
         },
         .zsurf = .{
-            .url = "git+https://github.com/N283T/zsurf.git#fb3e0b8cd25a846485e87f5ad2fac16433c73f5c",
-            .hash = "zsurf-0.1.0-shn_Y5gIAgCmZXBUVFLofNr8ZZdkPbFdT2TLswrt01Mc",
+            .url = "git+https://github.com/N283T/zsurf.git#4351a9a69b70af059283fe2a70cf2748cb64b3da",
+            .hash = "zsurf-0.1.0-shn_Y5gIAgBK369yRTZZEjkLiXXaZDIgGDsPRXNkMJ8B",
         },
         .zpropka = .{
             .url = "git+https://github.com/N283T/zpropka.git#4d56508d429a69ea674be2a3d6b2b76c8e5441f3",
