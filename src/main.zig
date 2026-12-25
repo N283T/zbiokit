@@ -36,10 +36,15 @@ const usage =
     \\  sasa       --input <file> [--points 100] [--probe 1.4] [--json]
     \\  surf       --input <file> [--probe 1.4] [--cell 0.2] [--threads N] [--mesh <out.ply|.obj|.glb>] [--mesh-step 0.3] [--hydrogens] [--water] [--json]
     \\  hyd        --input <file> --out <file> [--ph 7.0] [--no-opt]
-    \\  pocket     --input <file> [--method alpha_sphere|castp|ligsite|pocketpicker|ghecom|kvfinder|autosite|sitemap|qsitefinder|topofield|consensus]
+    \\  pocket     --input <file> [--dynamic] [--method alpha_sphere|castp|ligsite|pocketpicker|ghecom|kvfinder|autosite|sitemap|qsitefinder|topofield|consensus]
     \\             [--scorer auto|calibrated|fpocket|sitemap|autosite|geometric|druggability|energy|topofield] [--tunnels] [--top N] [--threads N]
     \\             [--json|--jsonl] [--csv <path>] [--parquet <path>] [--cif <path>] [--bcif <path>]
     \\             [--export-vina <path>] [--export-boltz <path>] [--export-mvsj <path>]
+    \\  dynpocket  --input <file> [--enm auto|pfanm|anm|rtb] [--modes K] [--rmsd A] [--samples N]
+    \\             [--rank hybrid|max|cryptic|allosteric] [--method <name>] [--scorer <name>]
+    \\             [--device auto|metal|cuda|cpu] [--threads N] [--json|--jsonl] [--parquet <path>]
+    \\             [--mrc-freq <path>] [--mrc-cryptic <path>] [--export-opened-cif <path>]
+    \\             [--export-vina <path>] [--export-boltz <path>]
     \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
     \\  pka        --input <file> [--json]   (requires -Dpropka=true)
     \\
@@ -171,6 +176,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdHyd(allocator, sub, out);
     } else if (std.mem.eql(u8, cmd, "pocket")) {
         try cmdPocket(allocator, io, sub, out, errw);
+    } else if (std.mem.eql(u8, cmd, "dynpocket")) {
+        try cmdDynPocket(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "fixer")) {
         try cmdFixer(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "pka")) {
@@ -1390,6 +1397,7 @@ const pocket_usage =
     \\
     \\Options:
     \\  -i, --input <file>        Input structure (.pdb, .cif, .mmcif, .bcif [+ .gz/.zst/.lz4])
+    \\  --dynamic                 Route to NMA-driven dynamic, cryptic & allosteric engine (same as `zbiokit dynpocket`)
     \\  --method <name>           Detector: alpha_sphere (default), castp, ligsite, pocketpicker,
     \\                            ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, consensus
     \\  --scorer <name>           Scorer: auto (default -> calibrated/zscore), calibrated, fpocket,
@@ -1418,6 +1426,12 @@ fn mvsjFormatForPath(path: []const u8) []const u8 {
 }
 
 fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, errw: *std.Io.Writer) !void {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--dynamic")) {
+            return cmdDynPocket(allocator, io, args, out, errw);
+        }
+    }
+
     var input: ?[]const u8 = null;
     var top_k_opt: ?usize = null;
     var n_threads: u32 = 0;
@@ -1618,6 +1632,321 @@ fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *s
         var fw = f.writerStreaming(io, &buf);
         try zpocket.io.adapters.writeMolViewSpec(&fw.interface, in_path, mvsjFormatForPath(in_path), res.pockets, top_k_opt orelse 5);
         try fw.interface.flush();
+    }
+}
+
+const dynpocket_usage =
+    \\Usage: zbiokit dynpocket --input <file> [options]
+    \\       zbiokit pocket --dynamic --input <file> [options]
+    \\
+    \\  Physics-based NMA-driven dynamic, cryptic & allosteric pocket engine
+    \\  (zero-copy StructureView -> zpocket.dyn + znma PRS/LRT).
+    \\
+    \\Options:
+    \\  -i, --input <file>        Input structure (.pdb, .cif, .mmcif, .bcif [+ .gz/.zst/.lz4])
+    \\  --enm <kind>              Elastic network model: auto (default: pfanm <= 600 res,
+    \\                            rtb > 600 res), pfanm, anm, rtb
+    \\  --rtb-threshold <N>       Residue count threshold for --enm auto -> rtb (default: 600)
+    \\  --modes <K>               Lowest non-trivial NMA modes to sample (default: 8)
+    \\  --rmsd <A>                Target C-alpha excursion RMSD in A (default: 2.0)
+    \\  --samples <N>             Total ensemble frames incl. apo frame 0 (default: 1 + 2*K)
+    \\  --rank <mode>             Track ranking: hybrid (default: apo + cryptic), max,
+    \\                            cryptic, allosteric (0.8*max + 0.2*norm_prs_eff)
+    \\  --allosteric-min-dist <A> Min centroid distance for distal PRS couplings (default: 8.0)
+    \\  --method <name>           Pocket detector: alpha_sphere (default), topofield, castp,
+    \\                            ghecom, kvfinder, ligsite, pocketpicker, sitemap, autosite, qsitefinder
+    \\  --scorer <name>           Scorer: auto (default -> calibrated/zscore), calibrated, fpocket,
+    \\                            sitemap, autosite, topofield, geometric, druggability, energy
+    \\  --device <dev>            NMA compute device: auto (default), metal, cuda, cpu
+    \\  --threads <N>             Worker threads for ensemble pocket tracking (default: CPU count)
+    \\  --grid-spacing <A>        Voxel spacing for --mrc-freq/--mrc-cryptic (default: 1.0)
+    \\  --track <id>              1-based track ID for --export-* (default: 1)
+    \\  --top <N>                 Max tracks in text summary (default: 10)
+    \\  -o, --out, --output <p>   Write primary output to file (default: stdout)
+    \\  --json                    Write full zpocket dyn JSON report
+    \\  --jsonl                   Write newline-delimited JSON (one record per dynamic track)
+    \\  --parquet <path>          Write Snappy-compressed Apache Parquet table of dynamic tracks
+    \\  --mrc-freq <path>         Write 3D openness frequency map (.mrc or .dx)
+    \\  --mrc-cryptic <path>      Write 3D cryptic opening gain map (.mrc or .dx)
+    \\  --export-opened-cif <p>   Export exact NMA-opened all-atom mmCIF for selected track
+    \\  --export-vina <path>      Write AutoDock Vina / GNINA box config for opened pocket (+4 A)
+    \\  --export-boltz <path>     Write Boltz-2 pocket constraints YAML for opened pocket
+    \\  -h, --help                Show this help message
+    \\
+;
+
+fn writeDynVolumetricMap(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    grid: zpocket.geom.voxel_grid.VoxelGrid,
+    values: []const f32,
+) !void {
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer f.close(io);
+    var buf: [65536]u8 = undefined;
+    var fw = f.writerStreaming(io, &buf);
+    if (std.ascii.endsWithIgnoreCase(path, ".dx")) {
+        try zpocket.io.volume_out.writeScalarGridDx(allocator, &fw.interface, grid.nx, grid.ny, grid.nz, grid.origin, grid.spacing, values);
+    } else {
+        try zpocket.io.volume_out.writeScalarGridMrc(
+            allocator,
+            &fw.interface,
+            grid.nx,
+            grid.ny,
+            grid.nz,
+            .{ @floatCast(grid.origin[0]), @floatCast(grid.origin[1]), @floatCast(grid.origin[2]) },
+            @floatCast(grid.spacing),
+            values,
+        );
+    }
+    try fw.interface.flush();
+}
+
+fn cmdDynPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, errw: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var parquet_path: ?[]const u8 = null;
+    var mrc_freq_path: ?[]const u8 = null;
+    var mrc_cryptic_path: ?[]const u8 = null;
+    var opened_cif_path: ?[]const u8 = null;
+    var vina_path: ?[]const u8 = null;
+    var boltz_path: ?[]const u8 = null;
+    var emit_json = false;
+    var emit_jsonl = false;
+    var scorer_explicit = false;
+    var samples_explicit = false;
+    var top_k_opt: ?usize = null;
+    var selected_track_id: u32 = 1;
+    var n_threads: u32 = 0;
+
+    var dp: zpocket.dyn.DynParams = .{};
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try out.writeAll(dynpocket_usage);
+            return;
+        } else if (std.mem.eql(u8, arg, "--dynamic")) {
+            continue;
+        } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "--output")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--enm")) {
+            const v = try argVal(args, &i);
+            dp.ensemble.enm_kind = zpocket.dyn.EnmKind.fromString(v) orelse {
+                try errw.print("error: unknown --enm '{s}' (expected auto, pfanm, anm, or rtb)\n", .{v});
+                return error.InvalidEnm;
+            };
+        } else if (std.mem.eql(u8, arg, "--rtb-threshold")) {
+            dp.ensemble.rtb_threshold = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (dp.ensemble.rtb_threshold == 0) return error.InvalidRtbThreshold;
+        } else if (std.mem.eql(u8, arg, "--modes")) {
+            dp.ensemble.n_modes = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (dp.ensemble.n_modes == 0) return error.InvalidModes;
+        } else if (std.mem.eql(u8, arg, "--rmsd")) {
+            dp.ensemble.rmsd = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--samples")) {
+            dp.ensemble.n_samples = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (dp.ensemble.n_samples == 0) return error.InvalidSamples;
+            samples_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--rank")) {
+            const v = try argVal(args, &i);
+            dp.score.rank_mode = zpocket.dyn.TrackRankMode.fromString(v) orelse {
+                try errw.print("error: unknown --rank '{s}' (expected hybrid, max, cryptic, or allosteric)\n", .{v});
+                return error.InvalidRankMode;
+            };
+        } else if (std.mem.eql(u8, arg, "--allosteric-min-dist")) {
+            dp.score.allosteric_min_dist = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--method")) {
+            const v = try argVal(args, &i);
+            dp.pipeline.detector = zpocket.model.DetectorKind.fromString(v) orelse {
+                try errw.print("error: unknown --method '{s}'\n", .{v});
+                return error.InvalidMethod;
+            };
+            if (!scorer_explicit) dp.pipeline.scorer = zpocket.model.params.defaultScorerForDetector(dp.pipeline.detector);
+        } else if (std.mem.eql(u8, arg, "--scorer")) {
+            const v = try argVal(args, &i);
+            if (zpocket.cli.isAutoScorer(v)) {
+                scorer_explicit = false;
+                dp.pipeline.scorer = zpocket.model.params.defaultScorerForDetector(dp.pipeline.detector);
+            } else {
+                dp.pipeline.scorer = zpocket.model.ScorerKind.fromString(v) orelse {
+                    try errw.print("error: unknown --scorer '{s}'\n", .{v});
+                    return error.InvalidScorer;
+                };
+                scorer_explicit = true;
+            }
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            const v = try argVal(args, &i);
+            dp.ensemble.device = zpocket.dyn.DeviceKind.parse(v) orelse {
+                try errw.print("error: unknown --device '{s}' (expected auto, metal, cuda, or cpu)\n", .{v});
+                return error.InvalidDevice;
+            };
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            n_threads = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (n_threads == 0) return error.InvalidThreads;
+        } else if (std.mem.eql(u8, arg, "--grid-spacing")) {
+            dp.track.volume_grid_spacing = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--track")) {
+            selected_track_id = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (selected_track_id == 0) return error.InvalidTrackId;
+        } else if (std.mem.eql(u8, arg, "--top")) {
+            top_k_opt = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            emit_json = true;
+            emit_jsonl = false;
+        } else if (std.mem.eql(u8, arg, "--jsonl")) {
+            emit_jsonl = true;
+            emit_json = false;
+        } else if (std.mem.eql(u8, arg, "--parquet")) {
+            parquet_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--mrc-freq")) {
+            mrc_freq_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--mrc-cryptic")) {
+            mrc_cryptic_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-opened-cif")) {
+            opened_cif_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-vina")) {
+            vina_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-boltz")) {
+            boltz_path = try argVal(args, &i);
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try errw.print("error: unknown dynpocket option '{s}'\n", .{arg});
+            return error.UnknownOption;
+        } else if (input == null) {
+            input = arg;
+        } else {
+            try errw.print("error: unexpected positional argument '{s}'\n", .{arg});
+            return error.UnexpectedArgument;
+        }
+    }
+
+    const in_path = input orelse return error.MissingInput;
+    if (!scorer_explicit) {
+        dp.pipeline.scorer = zpocket.model.params.defaultScorerForDetector(dp.pipeline.detector);
+    }
+    if (!samples_explicit) {
+        dp.ensemble.n_samples = 1 + 2 * dp.ensemble.n_modes;
+    }
+    dp.track.n_threads = if (n_threads == 0) @intCast(std.Thread.getCpuCount() catch 1) else n_threads;
+    dp.track.compute_volume_maps = (mrc_freq_path != null or mrc_cryptic_path != null);
+    try dp.validate();
+
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    var views = try zbiokit.pocket_view.PocketViews.fromStructure(allocator, &s, .{});
+    defer views.deinit();
+
+    var res = try zpocket.dyn.runDyn(allocator, views.detectionView(), dp);
+    defer res.deinit();
+    const entry_id = zpocket.io.loader.extractEntryId(in_path);
+
+    // 1. Primary output (--json, --jsonl, or human-readable summary).
+    {
+        var out_file: ?std.Io.File = null;
+        defer if (out_file) |f| f.close(io);
+        if (out_path) |op| out_file = try std.Io.Dir.cwd().createFile(io, op, .{});
+        var file_buf: [65536]u8 = undefined;
+        var fw = if (out_file) |f| f.writerStreaming(io, &file_buf) else undefined;
+        const w: *std.Io.Writer = if (out_file != null) &fw.interface else out;
+
+        if (emit_json) {
+            try zpocket.apps.dyn.writeDynJson(w, entry_id, &res, dp);
+        } else if (emit_jsonl) {
+            try zpocket.apps.dyn.writeDynJsonl(w, entry_id, &res);
+        } else {
+            const show = @min(top_k_opt orelse 10, res.tracks().len);
+            try w.print("zpocket dyn ({s}/{s}/{s}/{s}, frames={d}, device={s}): tracked {d} dynamic pocket(s)\n", .{
+                res.ensemble.enm_kind.name(),
+                res.scored.rank_mode.name(),
+                dp.pipeline.detector.name(),
+                dp.pipeline.scorer.name(),
+                res.ensemble.frames.len,
+                res.ensemble.device_used.name(),
+                res.tracks().len,
+            });
+            for (res.tracks()[0..show]) |t| {
+                try w.print(
+                    "  #{d}: hybrid={d:.3} cryptic={d:.3} allo={d:.3} score={d:.3}->{d:.3} vol={d:.1}->{d:.1} A^3 p_open={d:.2} prs_eff={d:.3} distal={d}\n",
+                    .{
+                        t.id,
+                        t.hybrid_score,
+                        t.cryptic_score,
+                        t.allosteric_score,
+                        t.score_apo,
+                        t.score_max,
+                        t.vol_apo,
+                        t.vol_max,
+                        t.boltzmann_p_open,
+                        t.allosteric_effectiveness,
+                        t.allosteric_couplings.len,
+                    },
+                );
+            }
+        }
+        if (out_file != null) try w.flush();
+    }
+
+    // 2. Optional Parquet table.
+    if (parquet_path) |pp| {
+        const f = try std.Io.Dir.cwd().createFile(io, pp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.apps.dyn.writeDynParquet(allocator, &fw.interface, entry_id, res.tracks());
+        try fw.interface.flush();
+    }
+
+    // 3. Optional 3D openness frequency & cryptic gain volumetric maps (.mrc / .dx).
+    if (res.tracking.volume_maps) |vm| {
+        if (mrc_freq_path) |fp| {
+            try writeDynVolumetricMap(allocator, io, fp, vm.grid, vm.openness_freq);
+        }
+        if (mrc_cryptic_path) |cp| {
+            try writeDynVolumetricMap(allocator, io, cp, vm.grid, vm.cryptic_gain);
+        }
+    }
+
+    // 4. Optional opened-conformation mmCIF, Vina box, and Boltz-2 YAML exports.
+    const want_track_export = opened_cif_path != null or vina_path != null or boltz_path != null;
+    if (want_track_export and res.tracks().len > 0) {
+        const track_idx: usize = @min(@as(usize, selected_track_id - 1), res.tracks().len - 1);
+        const sel_track = res.tracks()[track_idx];
+        const sel_pocket = res.bestPocketCandidate(track_idx);
+        const sel_frame = res.bestOpenedFrame(track_idx);
+
+        if (opened_cif_path) |ocp| {
+            const f = try std.Io.Dir.cwd().createFile(io, ocp, .{});
+            defer f.close(io);
+            var buf: [65536]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            try zpocket.apps.dyn.writeOpenedMmcif(&fw.interface, entry_id, views.detectionView(), sel_frame, sel_track);
+            try fw.interface.flush();
+        }
+        if (vina_path) |vp| {
+            const f = try std.Io.Dir.cwd().createFile(io, vp, .{});
+            defer f.close(io);
+            var buf: [4096]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            var pk_copy = sel_pocket;
+            pk_copy.id = sel_track.id;
+            try zpocket.io.adapters.writeVinaBox(&fw.interface, pk_copy, 4.0);
+            try fw.interface.flush();
+        }
+        if (boltz_path) |bp| {
+            const f = try std.Io.Dir.cwd().createFile(io, bp, .{});
+            defer f.close(io);
+            var buf: [16384]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            var pk_copy = sel_pocket;
+            pk_copy.id = sel_track.id;
+            pk_copy.score = sel_track.score_max;
+            try zpocket.io.adapters.writeBoltzPocketYaml(&fw.interface, pk_copy, "L");
+            try fw.interface.flush();
+        }
     }
 }
 

@@ -648,3 +648,128 @@ test "PocketViews + zpocket v0.2 multi-algo, calibrated auto scorer, and modern 
         }
     }
 }
+
+test "PocketViews + zpocket.dyn end-to-end (NMA ensemble, ranking, PRS, and exports)" {
+    const alloc = std.testing.allocator;
+    const cif_bytes = try buildSyntheticCavityMmcif(alloc);
+    defer alloc.free(cif_bytes);
+
+    var s = try structure_mod.parseBytes(alloc, "synth_cavity.cif", cif_bytes, .{ .skip_water = true });
+    defer s.deinit();
+
+    var views = try PocketViews.fromStructure(alloc, &s, .{});
+    defer views.deinit();
+    try std.testing.expect(views.coords_borrowed);
+
+    const dp: zpocket.dyn.DynParams = .{
+        .ensemble = .{
+            .enm_kind = .auto,
+            .rtb_threshold = 600,
+            .n_modes = 3,
+            .rmsd = 1.5,
+            .n_samples = 7,
+            .device = .cpu,
+        },
+        .pipeline = .{
+            .detector = .alpha_sphere,
+            .scorer = .calibrated,
+        },
+        .track = .{
+            .compute_volume_maps = true,
+            .volume_grid_spacing = 1.5,
+            .n_threads = 2,
+        },
+        .score = .{
+            .rank_mode = .hybrid,
+        },
+    };
+
+    var res = try zpocket.dyn.runDyn(alloc, views.detectionView(), dp);
+    defer res.deinit();
+
+    // --enm auto resolves to pfanm for N <= 600 residues and preserves exact intra-residue bonds.
+    try std.testing.expectEqual(zpocket.dyn.EnmKind.pfanm, res.ensemble.enm_kind);
+    try std.testing.expectEqual(@as(usize, 7), res.ensemble.frames.len);
+    try std.testing.expect(res.tracks().len >= 1);
+    try std.testing.expect(res.residues().len > 0);
+
+    for (res.ensemble.frames) |*fr| {
+        const bond_err = zpocket.dyn.ensemble.maxIntraResidueBondError(views.detectionView(), &res.ensemble.res_map, fr);
+        try std.testing.expect(bond_err < 1e-12);
+    }
+
+    for (res.tracks(), 0..) |t, ti| {
+        try std.testing.expect(t.hybrid_score >= @max(0.0, t.score_apo));
+        try std.testing.expect(t.cryptic_score >= 0.0);
+        try std.testing.expect(t.allosteric_score >= 0.0);
+        try std.testing.expect(std.math.isFinite(t.allosteric_effectiveness) and t.allosteric_effectiveness >= 0.0);
+        try std.testing.expect(std.math.isFinite(t.allosteric_sensitivity) and t.allosteric_sensitivity >= 0.0);
+        if (ti > 0) {
+            try std.testing.expect(res.tracks()[ti - 1].hybrid_score >= t.hybrid_score);
+        }
+    }
+
+    // JSON export
+    var json_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer json_aw.deinit();
+    try zpocket.apps.dyn.writeDynJson(&json_aw.writer, "SYNTH_CAVITY", &res, dp);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_aw.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("pfanm", parsed.value.object.get("enm").?.string);
+    try std.testing.expectEqualStrings("hybrid", parsed.value.object.get("rank_mode").?.string);
+    try std.testing.expect(parsed.value.object.get("tracks").?.array.items.len == res.tracks().len);
+    try std.testing.expect(parsed.value.object.get("residues").?.array.items.len == res.residues().len);
+
+    // JSONL export
+    var jsonl_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer jsonl_aw.deinit();
+    try zpocket.apps.dyn.writeDynJsonl(&jsonl_aw.writer, "SYNTH_CAVITY", &res);
+    try std.testing.expect(jsonl_aw.written().len > 0);
+
+    // Snappy Parquet export
+    var pq_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer pq_aw.deinit();
+    try zpocket.apps.dyn.writeDynParquet(alloc, &pq_aw.writer, "SYNTH_CAVITY", res.tracks());
+    var pf = try commons.io.parquet.ParquetFile.openSlice(alloc, pq_aw.written());
+    defer pf.deinit();
+    try std.testing.expectEqual(res.tracks().len, pf.numRows());
+
+    // Volumetric MRC2014 openness & cryptic gain maps
+    const vm = res.tracking.volume_maps.?;
+    var mrc_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer mrc_aw.deinit();
+    try zpocket.io.volume_out.writeScalarGridMrc(
+        alloc,
+        &mrc_aw.writer,
+        vm.grid.nx,
+        vm.grid.ny,
+        vm.grid.nz,
+        .{ @floatCast(vm.grid.origin[0]), @floatCast(vm.grid.origin[1]), @floatCast(vm.grid.origin[2]) },
+        @floatCast(vm.grid.spacing),
+        vm.openness_freq,
+    );
+    try std.testing.expect(mrc_aw.written().len > 1024);
+
+    // Opened-conformation mmCIF, Vina box, and Boltz-2 YAML (must keep label_asym_id = A!)
+    const sel_track = res.tracks()[0];
+    const sel_frame = res.bestOpenedFrame(0);
+    var sel_pocket = res.bestPocketCandidate(0);
+    sel_pocket.id = sel_track.id;
+
+    var cif_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cif_aw.deinit();
+    try zpocket.apps.dyn.writeOpenedMmcif(&cif_aw.writer, "SYNTH_CAVITY", views.detectionView(), sel_frame, sel_track);
+    try std.testing.expect(std.mem.indexOf(u8, cif_aw.written(), "_zpocket_dyn_meta.track_id") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cif_aw.written(), "_atom_site.Cartn_x") != null);
+
+    var vina_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer vina_aw.deinit();
+    try zpocket.io.adapters.writeVinaBox(&vina_aw.writer, sel_pocket, 4.0);
+    try std.testing.expect(std.mem.indexOf(u8, vina_aw.written(), "center_x = ") != null);
+
+    var boltz_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer boltz_aw.deinit();
+    try zpocket.io.adapters.writeBoltzPocketYaml(&boltz_aw.writer, sel_pocket, "L");
+    try std.testing.expect(std.mem.indexOf(u8, boltz_aw.written(), "binder: L") != null);
+    try std.testing.expect(std.mem.indexOf(u8, boltz_aw.written(), "- [A, ") != null);
+}
