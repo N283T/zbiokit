@@ -36,7 +36,10 @@ const usage =
     \\  sasa       --input <file> [--points 100] [--probe 1.4] [--json]
     \\  surf       --input <file> [--probe 1.4] [--cell 0.2] [--threads N] [--mesh <out.ply|.obj|.glb>] [--mesh-step 0.3] [--hydrogens] [--water] [--json]
     \\  hyd        --input <file> --out <file> [--ph 7.0] [--no-opt]
-    \\  pocket     --input <file> [--top 10] [--json]
+    \\  pocket     --input <file> [--method alpha_sphere|castp|ligsite|pocketpicker|ghecom|kvfinder|autosite|sitemap|qsitefinder|topofield|consensus]
+    \\             [--scorer auto|calibrated|fpocket|sitemap|autosite|geometric|druggability|energy|topofield] [--tunnels] [--top N] [--threads N]
+    \\             [--json|--jsonl] [--csv <path>] [--parquet <path>] [--cif <path>] [--bcif <path>]
+    \\             [--export-vina <path>] [--export-boltz <path>] [--export-mvsj <path>]
     \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
     \\  pka        --input <file> [--json]   (requires -Dpropka=true)
     \\
@@ -167,7 +170,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "hyd")) {
         try cmdHyd(allocator, sub, out);
     } else if (std.mem.eql(u8, cmd, "pocket")) {
-        try cmdPocket(allocator, io, sub, out);
+        try cmdPocket(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "fixer")) {
         try cmdFixer(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "pka")) {
@@ -1382,130 +1385,239 @@ fn cmdHyd(allocator: Allocator, args: []const []const u8, out: *std.Io.Writer) !
     try out.print("zhyd: placed={d} residues={d} movers={d}\n", .{ res.n_placed, res.n_residues, res.n_movers });
 }
 
-fn elementToAtomicNum(elem: []const u8) u8 {
-    if (elem.len == 0) return 6;
-    if (elem.len == 1) {
-        return switch (std.ascii.toUpper(elem[0])) {
-            'H' => 1,
-            'C' => 6,
-            'N' => 7,
-            'O' => 8,
-            'F' => 9,
-            'P' => 15,
-            'S' => 16,
-            'I' => 53,
-            else => 6,
-        };
-    }
-    if (std.ascii.eqlIgnoreCase(elem, "CL")) return 17;
-    if (std.ascii.eqlIgnoreCase(elem, "BR")) return 35;
-    if (std.ascii.eqlIgnoreCase(elem, "SE")) return 34;
-    if (std.ascii.eqlIgnoreCase(elem, "ZN")) return 30;
-    if (std.ascii.eqlIgnoreCase(elem, "MG")) return 12;
-    if (std.ascii.eqlIgnoreCase(elem, "CA")) return 20;
-    if (std.ascii.eqlIgnoreCase(elem, "FE")) return 26;
-    if (std.ascii.eqlIgnoreCase(elem, "MN")) return 25;
-    if (std.ascii.eqlIgnoreCase(elem, "CU")) return 29;
-    return 6;
+const pocket_usage =
+    \\Usage: zbiokit pocket --input <file> [options]
+    \\
+    \\Options:
+    \\  -i, --input <file>        Input structure (.pdb, .cif, .mmcif, .bcif [+ .gz/.zst/.lz4])
+    \\  --method <name>           Detector: alpha_sphere (default), castp, ligsite, pocketpicker,
+    \\                            ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, consensus
+    \\  --scorer <name>           Scorer: auto (default -> calibrated/zscore), calibrated, fpocket,
+    \\                            sitemap, autosite, geometric, druggability, energy, topofield
+    \\  --tunnels                 Compute Voronoi dual-graph exit tunnels (CAVER/MOLE) in castp
+    \\  --top <N>                 Max pockets in text summary (default: 10) / MVSJ export (default: 5)
+    \\  --threads <N>             Worker threads for descriptors (default: CPU count)
+    \\  --json                    Write full zpocket v0.2 JSON to stdout
+    \\  --jsonl                   Write single-line JSONL record to stdout
+    \\  --csv <path>              Write 29-column pocket summary CSV table
+    \\  --parquet <path>          Write Snappy-compressed Apache Parquet table
+    \\  --cif <path>              Write mmCIF site annotations (_zpocket_site/_residue/_point)
+    \\  --bcif <path>             Write BinaryCIF 0.3.0 site annotations
+    \\  --export-vina <path>      Write AutoDock Vina / GNINA box config for top pocket (+4 A padding)
+    \\  --export-boltz <path>     Write Boltz-2 pocket constraints YAML for top pocket
+    \\  --export-mvsj <path>      Write MolViewSpec JSON (.mvsj) for Mol* visualization
+    \\  -h, --help                Show this help message
+    \\
+;
+
+fn mvsjFormatForPath(path: []const u8) []const u8 {
+    const base = commons.io.compress.stripExtension(path);
+    if (std.ascii.endsWithIgnoreCase(base, ".bcif")) return "bcif";
+    if (std.ascii.endsWithIgnoreCase(base, ".cif") or std.ascii.endsWithIgnoreCase(base, ".mmcif")) return "mmcif";
+    return "pdb";
 }
 
-fn buildZpocketAtomData(allocator: Allocator, s: *const zbiokit.structure.Structure, include_het: bool) !zpocket.types.AtomData {
-    var count: usize = 0;
-    for (0..s.atomCount()) |i| {
-        if (!include_het and s.atom_is_hetatm[i]) continue;
-        if (zbiokit.structure.isHydrogenElement(s.atomElement(i))) continue;
-        count += 1;
-    }
-    const xs = try allocator.alloc(f64, count);
-    const ys = try allocator.alloc(f64, count);
-    const zs = try allocator.alloc(f64, count);
-    const vdws = try allocator.alloc(f64, count);
-    const bfs = try allocator.alloc(f64, count);
-    const anames = try allocator.alloc(zpocket.types.FixedString4, count);
-    const rnames = try allocator.alloc(zpocket.types.FixedString5, count);
-    const cids = try allocator.alloc(zpocket.types.FixedString4, count);
-    const rnums = try allocator.alloc(i32, count);
-    const elems = try allocator.alloc(u8, count);
-    const polars = try allocator.alloc(bool, count);
-
-    var idx: usize = 0;
-    for (0..s.atomCount()) |i| {
-        if (!include_het and s.atom_is_hetatm[i]) continue;
-        const el = s.atomElement(i);
-        if (zbiokit.structure.isHydrogenElement(el)) continue;
-        const r = s.atom_res[i];
-        xs[idx] = s.x[i];
-        ys[idx] = s.y[i];
-        zs[idx] = s.z[i];
-        vdws[idx] = zbiokit.contact.vdwRadius(el);
-        bfs[idx] = @floatCast(s.bfactor[i]);
-        anames[idx] = zpocket.types.FixedString4.fromSlice(s.atomName(i));
-        rnames[idx] = zpocket.types.FixedString5.fromSlice(s.resCompId(r));
-        cids[idx] = zpocket.types.FixedString4.fromSlice(s.resChainId(r));
-        rnums[idx] = s.res_seq_id[r];
-        const z = elementToAtomicNum(el);
-        elems[idx] = z;
-        polars[idx] = (z == 7 or z == 8 or z == 16);
-        idx += 1;
-    }
-
-    return .{
-        .x = xs,
-        .y = ys,
-        .z = zs,
-        .vdw_radius = vdws,
-        .bfactor = bfs,
-        .atom_name = anames,
-        .residue_name = rnames,
-        .chain_id = cids,
-        .residue_num = rnums,
-        .element = elems,
-        .is_polar = polars,
-        .allocator = allocator,
-    };
-}
-
-fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, errw: *std.Io.Writer) !void {
     var input: ?[]const u8 = null;
-    var top_k: usize = 10;
-    var json = false;
+    var top_k_opt: ?usize = null;
+    var n_threads: u32 = 0;
+    var emit_json = false;
+    var emit_jsonl = false;
+    var csv_path: ?[]const u8 = null;
+    var parquet_path: ?[]const u8 = null;
+    var cif_path: ?[]const u8 = null;
+    var bcif_path: ?[]const u8 = null;
+    var vina_path: ?[]const u8 = null;
+    var boltz_path: ?[]const u8 = null;
+    var mvsj_path: ?[]const u8 = null;
+    var scorer_explicit = false;
+    var params = zpocket.PipelineParams{};
+
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--input") or std.mem.eql(u8, args[i], "-i")) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try out.writeAll(pocket_usage);
+            return;
+        } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "-i")) {
             input = try argVal(args, &i);
-        } else if (std.mem.eql(u8, args[i], "--top")) {
-            top_k = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json = true;
+        } else if (std.mem.eql(u8, arg, "--method")) {
+            const v = try argVal(args, &i);
+            params.detector = zpocket.model.DetectorKind.fromString(v) orelse {
+                try errw.print("error: unknown --method '{s}' (expected alpha_sphere, castp, ligsite, pocketpicker, ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, consensus)\n", .{v});
+                return error.InvalidMethod;
+            };
+            if (!scorer_explicit) params.scorer = zpocket.model.params.defaultScorerForDetector(params.detector);
+        } else if (std.mem.eql(u8, arg, "--scorer")) {
+            const v = try argVal(args, &i);
+            if (zpocket.cli.isAutoScorer(v)) {
+                scorer_explicit = false;
+                params.scorer = zpocket.model.params.defaultScorerForDetector(params.detector);
+            } else {
+                params.scorer = zpocket.model.ScorerKind.fromString(v) orelse {
+                    try errw.print("error: unknown --scorer '{s}' (expected auto, calibrated, fpocket, sitemap, autosite, geometric, druggability, energy, topofield)\n", .{v});
+                    return error.InvalidScorer;
+                };
+                scorer_explicit = true;
+            }
+        } else if (std.mem.eql(u8, arg, "--tunnels")) {
+            params.castp.compute_tunnels = true;
+        } else if (std.mem.eql(u8, arg, "--top")) {
+            top_k_opt = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            n_threads = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            emit_json = true;
+        } else if (std.mem.eql(u8, arg, "--jsonl")) {
+            emit_jsonl = true;
+        } else if (std.mem.eql(u8, arg, "--csv")) {
+            csv_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--parquet")) {
+            parquet_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--cif")) {
+            cif_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--bcif")) {
+            bcif_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-vina")) {
+            vina_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-boltz")) {
+            boltz_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-mvsj")) {
+            mvsj_path = try argVal(args, &i);
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try errw.print("error: unknown pocket option '{s}'\n", .{arg});
+            return error.UnknownOption;
         } else if (input == null) {
-            input = args[i];
+            input = arg;
+        } else {
+            try errw.print("error: unexpected positional argument '{s}'\n", .{arg});
+            return error.UnexpectedArgument;
         }
     }
+
     const in_path = input orelse return error.MissingInput;
+    if (!scorer_explicit) {
+        params.scorer = zpocket.model.params.defaultScorerForDetector(params.detector);
+    }
+    params.n_threads = if (n_threads == 0) @intCast(std.Thread.getCpuCount() catch 1) else n_threads;
+    try params.validate();
+
+    const timer = zpocket.cli.Timer.start(io);
     var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
     defer s.deinit();
-    var det = try buildZpocketAtomData(allocator, &s, false);
-    defer det.deinit();
-    var sasa_a = try buildZpocketAtomData(allocator, &s, true);
-    defer sasa_a.deinit();
-    var res = try zpocket.pipeline.detectPockets(allocator, det, sasa_a, .{});
-    defer res.deinit();
+    var views = try zbiokit.pocket_view.PocketViews.fromStructure(allocator, &s, .{});
+    defer views.deinit();
 
-    const show = @min(top_k, res.pockets.len);
-    if (json) {
-        try out.print("{{\"file\":\"{s}\",\"n_pockets\":{d},\"top\":[", .{ std.fs.path.basename(in_path), res.pockets.len });
-        for (res.pockets[0..show], 0..) |p, idx| {
-            if (idx > 0) try out.writeByte(',');
-            const vol: f64 = if (p.descriptors) |d| d.volume else 0.0;
-            try out.print("{{\"rank\":{d},\"drug_score\":{d:.4},\"score\":{d:.4},\"volume\":{d:.2},\"n_spheres\":{d}}}", .{ idx + 1, p.drug_score, p.score, vol, p.sphere_indices.len });
-        }
-        try out.writeAll("]}\n");
+    var res = try zpocket.detectPockets(allocator, views.detectionView(), views.sasaView(), params);
+    defer res.deinit();
+    const elapsed_ms = timer.elapsedMs();
+    const entry_id = zpocket.io.loader.extractEntryId(in_path);
+
+    // Primary stdout output (--json, --jsonl, or human-readable summary).
+    if (emit_json) {
+        try zpocket.io.json.writeDetectionResult(out, &res);
+    } else if (emit_jsonl) {
+        try zpocket.io.json.writeBatchLine(out, in_path, &res, elapsed_ms);
     } else {
-        try out.print("zpocket: detected {d} pocket(s)\n", .{res.pockets.len});
+        const show = @min(top_k_opt orelse 10, res.pockets.len);
+        try out.print("zpocket ({s}/{s}): detected {d} pocket(s)\n", .{
+            res.detector.name(),
+            res.scorer.name(),
+            res.pockets.len,
+        });
         for (res.pockets[0..show], 0..) |p, idx| {
             const vol: f64 = if (p.descriptors) |d| d.volume else 0.0;
-            try out.print("  #{d}: drug_score={d:.3} score={d:.3} vol={d:.1} A^3 spheres={d}\n", .{ idx + 1, p.drug_score, p.score, vol, p.sphere_indices.len });
+            const rank: usize = if (p.id > 0) p.id else idx + 1;
+            try out.print("  #{d}: score={d:.3} drug_score={d:.3} vol={d:.1} A^3 elems={d} res={d}", .{
+                rank,
+                p.score,
+                p.drug_score,
+                vol,
+                p.geometry.elementCount(),
+                p.lining_residues.len,
+            });
+            if (p.tunnels.len > 0) {
+                try out.print(" tunnels={d}(bn={d:.2}A)", .{ p.tunnels.len, p.tunnels[0].bottleneck_radius });
+            }
+            if (p.consensus_detectors > 0) {
+                try out.print(" votes={d}", .{p.consensus_detectors});
+            }
+            try out.writeByte('\n');
         }
+    }
+
+    // Optional tabular & structured file exports.
+    if (csv_path) |cp| {
+        const f = try std.Io.Dir.cwd().createFile(io, cp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.io.table.writeCsvHeader(&fw.interface);
+        for (res.pockets) |p| {
+            try zpocket.io.table.writeCsvRow(&fw.interface, zpocket.io.table.rowFromPocket(entry_id, 0, p, res.scorer.name()));
+        }
+        try fw.interface.flush();
+    }
+    if (parquet_path) |pp| {
+        const rows = try allocator.alloc(zpocket.io.table.PocketRow, res.pockets.len);
+        defer allocator.free(rows);
+        for (res.pockets, rows) |p, *dst| {
+            dst.* = zpocket.io.table.rowFromPocket(entry_id, 0, p, res.scorer.name());
+        }
+        const f = try std.Io.Dir.cwd().createFile(io, pp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.io.table.writeParquet(allocator, &fw.interface, rows);
+        try fw.interface.flush();
+    }
+    if (cif_path) |cp| {
+        const f = try std.Io.Dir.cwd().createFile(io, cp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.io.struct_out.writeMmcif(&fw.interface, entry_id, &res);
+        try fw.interface.flush();
+    }
+    if (bcif_path) |bp| {
+        const bcif_bytes = try zpocket.io.struct_out.encodeBcif(allocator, entry_id, &res);
+        defer allocator.free(bcif_bytes);
+        const f = try std.Io.Dir.cwd().createFile(io, bp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try fw.interface.writeAll(bcif_bytes);
+        try fw.interface.flush();
+    }
+
+    // Optional downstream adapter exports.
+    if (vina_path) |vp| {
+        if (res.pockets.len > 0) {
+            const f = try std.Io.Dir.cwd().createFile(io, vp, .{});
+            defer f.close(io);
+            var buf: [4096]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            try zpocket.io.adapters.writeVinaBox(&fw.interface, res.pockets[0], 4.0);
+            try fw.interface.flush();
+        }
+    }
+    if (boltz_path) |bp| {
+        if (res.pockets.len > 0) {
+            const f = try std.Io.Dir.cwd().createFile(io, bp, .{});
+            defer f.close(io);
+            var buf: [16384]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            try zpocket.io.adapters.writeBoltzPocketYaml(&fw.interface, res.pockets[0], "L");
+            try fw.interface.flush();
+        }
+    }
+    if (mvsj_path) |mp| {
+        const f = try std.Io.Dir.cwd().createFile(io, mp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.io.adapters.writeMolViewSpec(&fw.interface, in_path, mvsjFormatForPath(in_path), res.pockets, top_k_opt orelse 5);
+        try fw.interface.flush();
     }
 }
 
