@@ -7,7 +7,7 @@ Unified downstream biomolecular structural analysis, quality-control, and struct
 `zbiokit` ties together the 3-tier ZBioKit stack without temporary files:
 - **Foundation (`zbiokit-commons`)**: single-pass SIMD mmCIF / BinaryCIF / PDB parsing with transparent `.gz` / `.zst` / `.lz4` decompression, Lean 4-verified uniform spatial grid (`spatial.Grid`), LPT multi-threaded scheduling, Apache Parquet writer, and biological assembly preparation (`prep`).
 - **Core single-parse modules** (operating directly on `zbiokit.structure.Structure`): `dssp`, `align` (`align_mod`), `usalign`, `ipsae`, `via_align`, `lol_align`, `rama8000`, `geom`, `contact`, `interface`, and `qc`.
-- **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zsurf` (solvent-excluded surface area, volume, and mesh), `zhyd` (also powers in-memory `--with-h`/`--protonate`), `zpocket`, `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
+- **Single-source-of-truth library links**: `zsasa` (SASA/BSA via plain slices to avoid diamond-type collisions with `zbiokit_commons@v0.2.1`), `zsurf` (solvent-excluded surface area, volume, and mesh), `zhyd` (also powers in-memory `--with-h`/`--protonate`), `zpocket`, `zgbsa` (clean-room MIT OBC2 Generalized Born implicit solvent with Metal/CUDA GPU acceleration), `z3di` (Foldseek 3Di structural alphabet), `zfixer`, `zchem`, and optional `zpropka` (`-Dpropka=true`, LGPL-2.1 boundary).
 - **Clean-room & formal verification**: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for MIT/Apache-2.0/CC BY 4.0 provenance (zero GPL code copied), `proofs/LolAlignBounds.lean` for LoL-align pruning soundness, and `proofs/UsAlignIpsaeBounds.lean` for US-align/`ipSAE` bounds and chain-permutation invariance (pure Lean 4, zero Mathlib, zero `sorry`).
 
 ## Build
@@ -46,7 +46,22 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 | `zbiokit dynpocket` | NMA-driven dynamic, cryptic & allosteric pocket engine via zero-copy `StructureView` + `zpocket.dyn`/`znma` (`--enm auto\|pfanm\|anm\|rtb`, `--modes`, `--rmsd`, `--samples`, `--rank hybrid\|max\|cryptic\|allosteric`, `--method`, `--scorer`, `--device`, `--threads`, `--json`/`--jsonl`/`--parquet`, `--mrc-freq`/`--mrc-cryptic`, `--export-opened-cif`/`--export-vina`/`--export-boltz`; also accessible via `zbiokit pocket --dynamic`) |
 | `zbiokit inflate` | `ProbeInflate` single-shot Directed-LRT + mechanics + Top8000 rotamer gate cryptic pocket engine via zero-copy `StructureView` + `zpocket.inflate`/`znma.mechanics` (`--enm auto\|pfanm\|anm\|rtb`, `--modes`, `--target-dr`, `--ablation full\|seeds\|lrt\|mechanics\|rotamer`, `--leverage-weight thermal\|unit`, `--max-inflate-loci`, `--device`, `--threads`, `--json`/`--jsonl`/`--parquet`, `--mrc-inflate`, `--export-opened-cif`/`--export-vina`/`--export-boltz`; also accessible via `zbiokit pocket --inflate`) |
 | `zbiokit sasrank` | Pure-Zig segmentation-free SAS-point + flat-array GBDT (+ optional verified physics) pocket & cryptic-site engine via zero-copy `StructureView` + `zpocket.sasrank` (`--profile ligand\|cryptic\|cryptic-static\|cryptic-physics`, `--physics`, `--model <path.json>`, `--point-threshold`, `--top`, `--threads`, `--format table\|json\|jsonl\|csv`, `--json`/`--jsonl`/`--csv`/`--parquet`/`--out-cif`/`--bcif`, `--export-vina`/`--export-boltz`/`--export-mvsj`; also accessible via `zbiokit pocket --method sasrank`) |
+| `zbiokit pocket-profile` | Single-parse 7-axis multi-physics pocket profiling engine (`--mode denovo\|ligand\|residues\|both`, `--ligand-file`, `--ligand-chain`/`--ligand-resseq`, `--residues`, LPT parallel `--batch <manifest.jsonl>`, `--with-nma` raw + within-protein Z-score & rank, `--with-gbsa` OBC2 Born radii & desolvation strain, optional `-Dpropka=true` `--with-pka`, `--with-surf` SES fractions, `--with-3di`, `--with-sasrank`/`--with-inflate`, DSSP + Top8000 Rama/rotamer strain, JSON/JSONL/CSV/Snappy Parquet, and boundary-free `--export-fgw-cloud`/`--export-fgw-dir` for `zot fgw`) |
 | `zbiokit sasa` / `surf` / `hyd` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zsurf`, `zhyd`, `zfixer`, and `zpropka` |
+
+### 7-Axis Pocket Profiling (`zbiokit pocket-profile`)
+
+Single-parse zero-copy profiling across geometry/Koenderink curvature (Axis 1), discrete-flow topology & tunnels (Axis 2), chemistry/ff14SB 4-probe/`zsurf` SES (Axis 3), in-memory `zgbsa` OBC2 Born radii & optional `-Dpropka=true` `zpropka` pKa shifts (Axis 4), `znma` ENM mechanics/PRS/MSF raw + within-protein Z-scores & ranks (Axis 5), DSSP + Top8000 strain + `sasrank`/`inflate` cryptic potential (Axis 6), and Foldseek 3Di entropy/histogram via `z3di` (Axis 7):
+
+```bash
+# Single structure (ligand-anchored, dual shells + de-novo comparison, all axes + FGW cloud)
+zbiokit pocket-profile complex.cif --mode both --cutoffs 4.5,6.0 --ligand-chain L --ligand-resseq 501 \
+  --all-axes --threads 8 --parquet profile.parquet --export-fgw-cloud pocket.csv
+
+# LPT receptor-grouped parallel batch profiling from JSONL manifest + per-pocket FGW clouds
+zbiokit pocket-profile --batch atlas_cohort.jsonl --all-axes --threads 8 \
+  --jsonl --out profiles.jsonl --parquet profiles.parquet --export-fgw-dir fgw_clouds/
+```
 
 ## Oracle Verification (Apple M5 Ultra, Zig 0.17.1 ReleaseFast)
 

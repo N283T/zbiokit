@@ -40,6 +40,7 @@ pub const rotamer = @import("rotamer.zig");
 pub const interface = @import("interface.zig");
 pub const qc = @import("qc.zig");
 pub const pocket_view = @import("pocket_view.zig");
+pub const pocket_profile = @import("pocket_profile.zig");
 
 pub const prep = commons.prep;
 pub const bcif = commons.io.bcif;
@@ -50,6 +51,8 @@ pub const hyd = @import("zhyd");
 pub const pocket = @import("zpocket");
 pub const fixer = @import("zfixer");
 pub const chem = @import("zchem");
+pub const gbsa = @import("zgbsa");
+pub const fold3di = @import("z3di");
 pub const propka = if (build_options.propka) @import("zpropka") else struct {};
 
 test {
@@ -68,6 +71,7 @@ test {
     _ = interface;
     _ = qc;
     _ = pocket_view;
+    _ = pocket_profile;
 }
 
 test "zsurf re-export computes 2-sphere SES" {
