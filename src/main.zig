@@ -2573,7 +2573,53 @@ fn cmdPocketProfile(
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--input") or std.mem.eql(u8, a, "-i")) {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            try out.writeAll(
+                \\Usage:
+                \\  zbiokit pocket-profile <structure> [options]
+                \\  zbiokit pocket-profile --batch <manifest.jsonl> [options]
+                \\
+                \\Single-parse 7-axis multi-physics pocket profiling engine.
+                \\
+                \\Target & Mode Options:
+                \\  --mode denovo|ligand|residues|both   Profiling mode (auto-inferred from inputs)
+                \\  --cutoff <A>                         Primary ligand lining cutoff (default: 4.5)
+                \\  --cutoff2 <A>                        Optional secondary lining cutoff (e.g. 6.0)
+                \\  --cutoffs <c1,c2>                    Dual ligand lining cutoffs (e.g. 4.5,6.0)
+                \\  --ligand-file <cif|pdb|sdf>          External ligand coordinates file
+                \\  --ligand-chain <C> --ligand-resseq <N>  In-complex ligand selection
+                \\  --residues <A:42,A:45,...>           Explicit lining residue specification
+                \\  --method <detector>                  De-novo detector (default: alpha_sphere)
+                \\  --top <N>                            Max de-novo pockets to profile (default: 5)
+                \\  --batch <manifest.jsonl>             LPT parallel batch profiling (Atlas schema)
+                \\  --pocket-id <id> --pocket-class <c>  Metadata tags for single-structure runs
+                \\
+                \\Physics Axis Options:
+                \\  --with-nma                           Axis 5: ENM mechanics/PRS/MSF (raw + Z-score + rank)
+                \\  --with-gbsa                          Axis 4: OBC2 Born radii & polar desolvation strain
+                \\  --with-pka                           Axis 4: PROPKA 3.5.1 |ΔpKa| (requires -Dpropka=true)
+                \\  --with-surf                          Axis 3: zsurf SES convex/toroidal/reentrant fractions
+                \\  --with-3di [--3di-weights <dir>]     Axis 7: Foldseek 3Di entropy & 20-state histogram
+                \\  --with-sasrank | --no-sasrank        Axis 6: SASRank ligand/cryptic scores (default: on)
+                \\  --sasrank-physics                    Enable 6 physics channels in SASRank features
+                \\  --with-inflate                       Axis 6: ProbeInflate LRT/rotamer-gate gain
+                \\  --no-topo | --no-tunnels             Disable Axis 2 discrete-flow / Voronoi tunnels
+                \\  --all-axes                           Enable all available biophysical axes
+                \\  --device auto|metal|cuda|cpu         Compute device for zgbsa and znma
+                \\  --threads <N>                        Worker threads (bit-identical determinism)
+                \\
+                \\Output & FGW Cloud Export:
+                \\  --format json|jsonl|csv|parquet      Primary output format (default: json)
+                \\  --json | --jsonl                     Shorthand format selectors
+                \\  --out <path>                         Write primary output to file
+                \\  --csv <path> --parquet <path>        Additional tabular / Snappy Parquet outputs
+                \\  --export-fgw-cloud <path.csv|.jsonl> Export boundary-free SAS point cloud for zot fgw
+                \\  --export-fgw-dir <dir>               Export per-pocket <pocket_id>.csv in batch mode
+                \\  --fgw-max-points <N>                 Max SAS points per FGW cloud (default: 128)
+                \\
+            );
+            return;
+        } else if (std.mem.eql(u8, a, "--input") or std.mem.eql(u8, a, "-i")) {
             input = try argVal(args, &i);
         } else if (std.mem.eql(u8, a, "--batch")) {
             batch_path = try argVal(args, &i);

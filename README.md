@@ -49,6 +49,20 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 | `zbiokit pocket-profile` | Single-parse 7-axis multi-physics pocket profiling engine (`--mode denovo\|ligand\|residues\|both`, `--ligand-file`, `--ligand-chain`/`--ligand-resseq`, `--residues`, LPT parallel `--batch <manifest.jsonl>`, `--with-nma` raw + within-protein Z-score & rank, `--with-gbsa` OBC2 Born radii & desolvation strain, optional `-Dpropka=true` `--with-pka`, `--with-surf` SES fractions, `--with-3di`, `--with-sasrank`/`--with-inflate`, DSSP + Top8000 Rama/rotamer strain, JSON/JSONL/CSV/Snappy Parquet, and boundary-free `--export-fgw-cloud`/`--export-fgw-dir` for `zot fgw`) |
 | `zbiokit sasa` / `surf` / `hyd` / `fixer` / `pka` | Library-linked single-source-of-truth wrappers for `zsasa`, `zsurf`, `zhyd`, `zfixer`, and `zpropka` |
 
+### 7-Axis Pocket Profiling (`zbiokit pocket-profile`)
+
+Single-parse zero-copy profiling across geometry/Koenderink curvature (Axis 1), discrete-flow topology & tunnels (Axis 2), chemistry/ff14SB 4-probe/`zsurf` SES (Axis 3), in-memory `zgbsa` OBC2 Born radii & optional `-Dpropka=true` `zpropka` pKa shifts (Axis 4), `znma` ENM mechanics/PRS/MSF raw + within-protein Z-scores & ranks (Axis 5), DSSP + Top8000 strain + `sasrank`/`inflate` cryptic potential (Axis 6), and Foldseek 3Di entropy/histogram via `z3di` (Axis 7):
+
+```bash
+# Single structure (ligand-anchored, dual shells + de-novo comparison, all axes + FGW cloud)
+zbiokit pocket-profile complex.cif --mode both --cutoffs 4.5,6.0 --ligand-chain L --ligand-resseq 501 \
+  --all-axes --threads 8 --parquet profile.parquet --export-fgw-cloud pocket.csv
+
+# LPT receptor-grouped parallel batch profiling from JSONL manifest + per-pocket FGW clouds
+zbiokit pocket-profile --batch atlas_cohort.jsonl --all-axes --threads 8 \
+  --jsonl --out profiles.jsonl --parquet profiles.parquet --export-fgw-dir fgw_clouds/
+```
+
 ## Oracle Verification (Apple M5 Ultra, Zig 0.17.1 ReleaseFast)
 
 Reproduce:
