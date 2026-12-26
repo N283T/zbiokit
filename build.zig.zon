@@ -17,8 +17,8 @@
             .hash = "zhyd-0.6.0-1dfSSTL-FwBvFHnsTXHYhLpUdkX2KvksNz0bZ_SIh3op",
         },
         .zpocket = .{
-            .url = "git+https://github.com/N283T/zpocket.git#68bb17af9ca9e189f0b00d8b2b0bce137500efdd",
-            .hash = "zpocket-0.2.0-Affp7oqUEwC6odTRTY3xqsAzeFy6ioY25_h0ZdxXeiXy",
+            .url = "git+https://github.com/N283T/zpocket.git#2079d9d7d94a54abbed6355cbceee6c68305c5f5",
+            .hash = "zpocket-0.2.0-Affp7kPYJACM1CP7nzHoTTyD7Rwq9nKgoTiOCms2EIPD",
         },
         .zfixer = .{
             .url = "git+https://github.com/N283T/zfixer.git#a7e7f1c32362b1bedbaae3182203a5b37fd067a9",

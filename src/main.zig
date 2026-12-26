@@ -36,8 +36,8 @@ const usage =
     \\  sasa       --input <file> [--points 100] [--probe 1.4] [--json]
     \\  surf       --input <file> [--probe 1.4] [--cell 0.2] [--threads N] [--mesh <out.ply|.obj|.glb>] [--mesh-step 0.3] [--hydrogens] [--water] [--json]
     \\  hyd        --input <file> --out <file> [--ph 7.0] [--no-opt]
-    \\  pocket     --input <file> [--dynamic|--inflate] [--method alpha_sphere|castp|ligsite|pocketpicker|ghecom|kvfinder|autosite|sitemap|qsitefinder|topofield|consensus]
-    \\             [--scorer auto|calibrated|fpocket|sitemap|autosite|geometric|druggability|energy|topofield] [--tunnels] [--top N] [--threads N]
+    \\  pocket     --input <file> [--dynamic|--inflate] [--method alpha_sphere|castp|ligsite|pocketpicker|ghecom|kvfinder|autosite|sitemap|qsitefinder|topofield|sasrank|consensus]
+    \\             [--scorer auto|calibrated|fpocket|sitemap|autosite|geometric|druggability|energy|topofield|sasrank] [--tunnels] [--top N] [--threads N]
     \\             [--json|--jsonl] [--csv <path>] [--parquet <path>] [--cif <path>] [--bcif <path>]
     \\             [--export-vina <path>] [--export-boltz <path>] [--export-mvsj <path>]
     \\  dynpocket  --input <file> [--enm auto|pfanm|anm|rtb] [--modes K] [--rmsd A] [--samples N]
@@ -50,6 +50,10 @@ const usage =
     \\             [--max-inflate-loci N] [--device auto|metal|cuda|cpu] [--threads N]
     \\             [--json|--jsonl] [--parquet <path>] [--mrc-inflate <path>]
     \\             [--export-opened-cif <path>] [--export-vina <path>] [--export-boltz <path>]
+    \\  sasrank    <structure> [--profile ligand|cryptic|cryptic-static|cryptic-physics] [--physics]
+    \\             [--model <path.json>] [--point-threshold <f64>] [--top N] [--threads N]
+    \\             [--format table|json|jsonl|csv] [--json|--jsonl] [--csv <path>] [--parquet <path>]
+    \\             [--out-cif <path>] [--bcif <path>] [--export-vina <path>] [--export-boltz <path>] [--export-mvsj <path>]
     \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
     \\  pka        --input <file> [--json]   (requires -Dpropka=true)
     \\
@@ -185,6 +189,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdDynPocket(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "inflate")) {
         try cmdInflate(allocator, io, sub, out, errw);
+    } else if (std.mem.eql(u8, cmd, "sasrank")) {
+        try cmdSasRank(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "fixer")) {
         try cmdFixer(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "pka")) {
@@ -1407,9 +1413,9 @@ const pocket_usage =
     \\  --dynamic                 Route to NMA-driven dynamic, cryptic & allosteric engine (same as `zbiokit dynpocket`)
     \\  --inflate                 Route to ProbeInflate directed-LRT + rotamer cryptic engine (same as `zbiokit inflate`)
     \\  --method <name>           Detector: alpha_sphere (default), castp, ligsite, pocketpicker,
-    \\                            ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, consensus
-    \\  --scorer <name>           Scorer: auto (default -> calibrated/zscore), calibrated, fpocket,
-    \\                            sitemap, autosite, geometric, druggability, energy, topofield
+    \\                            ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, sasrank, consensus
+    \\  --scorer <name>           Scorer: auto (default -> calibrated/zscore, sasrank for sasrank), calibrated,
+    \\                            fpocket, sitemap, autosite, geometric, druggability, energy, topofield, sasrank
     \\  --tunnels                 Compute Voronoi dual-graph exit tunnels (CAVER/MOLE) in castp
     \\  --top <N>                 Max pockets in text summary (default: 10) / MVSJ export (default: 5)
     \\  --threads <N>             Worker threads for descriptors (default: CPU count)
@@ -1469,7 +1475,7 @@ fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *s
         } else if (std.mem.eql(u8, arg, "--method")) {
             const v = try argVal(args, &i);
             params.detector = zpocket.model.DetectorKind.fromString(v) orelse {
-                try errw.print("error: unknown --method '{s}' (expected alpha_sphere, castp, ligsite, pocketpicker, ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, consensus)\n", .{v});
+                try errw.print("error: unknown --method '{s}' (expected alpha_sphere, castp, ligsite, pocketpicker, ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, sasrank, consensus)\n", .{v});
                 return error.InvalidMethod;
             };
             if (!scorer_explicit) params.scorer = zpocket.model.params.defaultScorerForDetector(params.detector);
@@ -1480,7 +1486,7 @@ fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *s
                 params.scorer = zpocket.model.params.defaultScorerForDetector(params.detector);
             } else {
                 params.scorer = zpocket.model.ScorerKind.fromString(v) orelse {
-                    try errw.print("error: unknown --scorer '{s}' (expected auto, calibrated, fpocket, sitemap, autosite, geometric, druggability, energy, topofield)\n", .{v});
+                    try errw.print("error: unknown --scorer '{s}' (expected auto, calibrated, fpocket, sitemap, autosite, geometric, druggability, energy, topofield, sasrank)\n", .{v});
                     return error.InvalidScorer;
                 };
                 scorer_explicit = true;
@@ -2203,6 +2209,322 @@ fn cmdInflate(allocator: Allocator, io: std.Io, args: []const []const u8, out: *
             try zpocket.io.adapters.writeBoltzPocketYaml(&fw.interface, pk, "L");
             try fw.interface.flush();
         }
+    }
+}
+
+const sasrank_usage =
+    \\Usage: zbiokit sasrank <structure> [options]
+    \\       zbiokit sasrank --input <file> [options]
+    \\
+    \\  SASRank: Pure-Zig Segmentation-Free SAS-Point + Flat-Array GBDT (+ Optional
+    \\  Verified Physics) Pocket & Cryptic-Site Engine
+    \\  (zero-copy StructureView -> zpocket.sasrank).
+    \\
+    \\Options:
+    \\  -i, --input <file>        Input structure (.pdb, .cif, .mmcif, .bcif [+ .gz/.zst/.lz4])
+    \\  --profile <name>          Embedded model: ligand (default), cryptic, cryptic-static, cryptic-physics
+    \\  --physics                 Enable 6 verified ENM/PRS/MSF/Top8000 rotamer physics channels
+    \\  --no-physics              Force static 34-feature mode (physics channels zeroed)
+    \\  --model <path.json>       Load runtime GBDT JSON model (zpocket_gbdt_v1 or LightGBM dump)
+    \\  --point-threshold <f64>   Min SAS-point probability for clustering (default: model / 0.35)
+    \\  --cluster-dist <A>        Single-linkage clustering distance in A (default: 3.0)
+    \\  --min-points <N>          Min positive SAS points per pocket cluster (default: 3)
+    \\  --points-per-atom <N>     Fibonacci sphere samples per heavy atom (default: 24)
+    \\  --lining-dist <A>         Lining heavy-atom cutoff from cluster points in A (default: 4.0)
+    \\  --no-descriptors          Skip unified pocket descriptors & NRDLD zdrug
+    \\  --enm <kind>              ENM for --physics: auto (default), pfanm, anm, rtb
+    \\  --device <dev>            NMA device for --physics: auto (default), metal, cuda, cpu
+    \\  --top <N>                 Max pockets in table summary (default: 10) / MVSJ export (default: 5)
+    \\  --threads <N>             Worker threads (default: CPU count)
+    \\  --format <fmt>            Primary output format: table (default), json, jsonl, csv
+    \\  -o, --out, --output <p>   Write primary output to file (default: stdout)
+    \\  --json                    Alias for --format json
+    \\  --jsonl                   Alias for --format jsonl
+    \\  --csv <path>              Write pocket summary CSV table
+    \\  --parquet <path>          Write Snappy-compressed Apache Parquet table
+    \\  --out-cif, --cif <path>   Write clean mmCIF site annotations (_zpocket_site/_residue/_point)
+    \\  --bcif <path>             Write BinaryCIF 0.3.0 site annotations
+    \\  --export-vina <path>      Write AutoDock Vina / GNINA box config for top pocket (+4 A padding)
+    \\  --export-boltz <path>     Write Boltz-2 pocket constraints YAML for top pocket
+    \\  --export-mvsj <path>      Write MolViewSpec JSON (.mvsj) for Mol* visualization
+    \\  -h, --help                Show this help message
+    \\
+;
+
+const SasRankFormat = enum { table, json, jsonl, csv };
+
+fn cmdSasRank(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, errw: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var model_path: ?[]const u8 = null;
+    var csv_path: ?[]const u8 = null;
+    var parquet_path: ?[]const u8 = null;
+    var cif_path: ?[]const u8 = null;
+    var bcif_path: ?[]const u8 = null;
+    var vina_path: ?[]const u8 = null;
+    var boltz_path: ?[]const u8 = null;
+    var mvsj_path: ?[]const u8 = null;
+    var fmt: SasRankFormat = .table;
+    var fmt_explicit = false;
+    var top_k_opt: ?usize = null;
+    var n_threads: u32 = 0;
+    var physics_explicit = false;
+
+    var rp: zpocket.sasrank.RunParams = .{};
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try out.writeAll(sasrank_usage);
+            return;
+        } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "--output")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            const v = try argVal(args, &i);
+            if (std.ascii.eqlIgnoreCase(v, "cryptic-static") or std.ascii.eqlIgnoreCase(v, "cryptic_static")) {
+                rp.profile = .cryptic;
+                if (!physics_explicit) rp.enable_physics = false;
+            } else if (std.ascii.eqlIgnoreCase(v, "cryptic-physics") or std.ascii.eqlIgnoreCase(v, "cryptic_physics")) {
+                rp.profile = .cryptic;
+                rp.enable_physics = true;
+                physics_explicit = true;
+            } else {
+                rp.profile = zpocket.sasrank.Profile.fromString(v) orelse {
+                    try errw.print("error: unknown --profile '{s}' (expected ligand, cryptic, cryptic-static, or cryptic-physics)\n", .{v});
+                    return error.InvalidProfile;
+                };
+            }
+        } else if (std.mem.eql(u8, arg, "--physics")) {
+            rp.enable_physics = true;
+            physics_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--no-physics")) {
+            rp.enable_physics = false;
+            physics_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            model_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--point-threshold")) {
+            rp.point_threshold = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--cluster-dist")) {
+            rp.cluster_distance = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--min-points")) {
+            rp.min_cluster_points = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (rp.min_cluster_points == 0) return error.InvalidMinPoints;
+        } else if (std.mem.eql(u8, arg, "--points-per-atom")) {
+            rp.points_per_atom = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (rp.points_per_atom == 0) return error.InvalidPointsPerAtom;
+        } else if (std.mem.eql(u8, arg, "--lining-dist")) {
+            rp.lining_distance = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--no-descriptors")) {
+            rp.compute_descriptors = false;
+        } else if (std.mem.eql(u8, arg, "--enm")) {
+            const v = try argVal(args, &i);
+            rp.enm_kind = zpocket.inflate.EnmKind.fromString(v) orelse {
+                try errw.print("error: unknown --enm '{s}' (expected auto, pfanm, anm, or rtb)\n", .{v});
+                return error.InvalidEnm;
+            };
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            const v = try argVal(args, &i);
+            rp.device = zpocket.inflate.DeviceKind.parse(v) orelse {
+                try errw.print("error: unknown --device '{s}' (expected auto, metal, cuda, or cpu)\n", .{v});
+                return error.InvalidDevice;
+            };
+        } else if (std.mem.eql(u8, arg, "--top")) {
+            top_k_opt = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            n_threads = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (n_threads == 0) return error.InvalidThreads;
+        } else if (std.mem.eql(u8, arg, "--format")) {
+            const v = try argVal(args, &i);
+            if (std.ascii.eqlIgnoreCase(v, "table")) {
+                fmt = .table;
+            } else if (std.ascii.eqlIgnoreCase(v, "json")) {
+                fmt = .json;
+            } else if (std.ascii.eqlIgnoreCase(v, "jsonl")) {
+                fmt = .jsonl;
+            } else if (std.ascii.eqlIgnoreCase(v, "csv")) {
+                fmt = .csv;
+            } else {
+                try errw.print("error: unknown --format '{s}' (expected table, json, jsonl, or csv)\n", .{v});
+                return error.InvalidFormat;
+            }
+            fmt_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            fmt = .json;
+            fmt_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--jsonl")) {
+            fmt = .jsonl;
+            fmt_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--csv")) {
+            csv_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--parquet")) {
+            parquet_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--out-cif") or std.mem.eql(u8, arg, "--cif")) {
+            cif_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--bcif")) {
+            bcif_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-vina")) {
+            vina_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-boltz")) {
+            boltz_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-mvsj")) {
+            mvsj_path = try argVal(args, &i);
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try errw.print("error: unknown sasrank option '{s}'\n", .{arg});
+            return error.UnknownOption;
+        } else if (input == null) {
+            input = arg;
+        } else {
+            try errw.print("error: unexpected positional argument '{s}'\n", .{arg});
+            return error.UnexpectedArgument;
+        }
+    }
+
+    const in_path = input orelse return error.MissingInput;
+    rp.n_threads = if (n_threads == 0) @intCast(std.Thread.getCpuCount() catch 1) else n_threads;
+
+    var owned_model: ?zpocket.sasrank.gbdt.OwnedModel = null;
+    defer if (owned_model) |*om| om.deinit();
+    if (model_path) |mp| {
+        owned_model = try zpocket.sasrank.gbdt.loadJsonFile(allocator, io, mp);
+        rp.external_model = owned_model.?.view();
+        if (!physics_explicit and owned_model.?.use_physics) {
+            rp.enable_physics = true;
+        }
+    }
+
+    try rp.validate();
+
+    if (!fmt_explicit) {
+        if (out_path) |op| {
+            if (std.ascii.endsWithIgnoreCase(op, ".json")) {
+                fmt = .json;
+            } else if (std.ascii.endsWithIgnoreCase(op, ".jsonl")) {
+                fmt = .jsonl;
+            } else if (std.ascii.endsWithIgnoreCase(op, ".csv")) {
+                fmt = .csv;
+            }
+        }
+    }
+
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    var views = try zbiokit.pocket_view.PocketViews.fromStructure(allocator, &s, .{});
+    defer views.deinit();
+
+    var res = try zpocket.sasrank.runSasRank(allocator, views.detectionView(), views.sasaView(), rp);
+    defer res.deinit();
+    const entry_id = zpocket.io.loader.extractEntryId(in_path);
+    const det_view = res.asDetectionResult();
+
+    // 1. Primary output (table, json, jsonl, or csv to stdout or -o/--out).
+    {
+        var out_file: ?std.Io.File = null;
+        defer if (out_file) |f| f.close(io);
+        if (out_path) |op| out_file = try std.Io.Dir.cwd().createFile(io, op, .{});
+        var file_buf: [65536]u8 = undefined;
+        var fw = if (out_file) |f| f.writerStreaming(io, &file_buf) else undefined;
+        const w: *std.Io.Writer = if (out_file != null) &fw.interface else out;
+
+        switch (fmt) {
+            .json => try zpocket.apps.sasrank.writeSasRankJson(w, entry_id, &res),
+            .jsonl => try zpocket.apps.sasrank.writeSasRankJsonl(w, entry_id, &res),
+            .csv => {
+                try zpocket.io.table.writeCsvHeader(w);
+                for (res.pockets) |p| {
+                    try zpocket.io.table.writeCsvRow(w, zpocket.io.table.rowFromPocket(entry_id, 0, p, "sasrank"));
+                }
+            },
+            .table => {
+                const show = @min(top_k_opt orelse 10, res.pockets.len);
+                try w.print("zpocket sasrank ({s}, model={s}, physics={s}, sas_pts={d}, pos_pts={d}): ranked {d} pocket(s)\n", .{
+                    res.profile.name(),
+                    res.model_name,
+                    if (res.physics_enabled) "on" else "off",
+                    res.n_sas_points,
+                    res.n_positive_points,
+                    res.pockets.len,
+                });
+                for (res.pockets[0..show], res.cluster_stats[0..show], 0..) |p, st, idx| {
+                    const vol: f64 = if (p.descriptors) |d| d.volume else 0.0;
+                    const rank: usize = if (p.id > 0) p.id else idx + 1;
+                    try w.print(
+                        "  #{d}: score={d:.3} mean_p={d:.3} max_p={d:.3} pts={d} drug_score={d:.3} vol={d:.1} A^3 res={d}\n",
+                        .{ rank, p.score, st.mean_prob, st.max_prob, st.n_points, p.drug_score, vol, p.lining_residues.len },
+                    );
+                }
+            },
+        }
+        if (out_file != null) try w.flush();
+    }
+
+    // 2. Optional secondary exports (CSV, Parquet, mmCIF, BinaryCIF, Vina, Boltz-2, MolViewSpec).
+    if (csv_path) |cp| {
+        const f = try std.Io.Dir.cwd().createFile(io, cp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.io.table.writeCsvHeader(&fw.interface);
+        for (res.pockets) |p| {
+            try zpocket.io.table.writeCsvRow(&fw.interface, zpocket.io.table.rowFromPocket(entry_id, 0, p, "sasrank"));
+        }
+        try fw.interface.flush();
+    }
+    if (parquet_path) |pp| {
+        const f = try std.Io.Dir.cwd().createFile(io, pp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.apps.sasrank.writeSasRankParquet(allocator, &fw.interface, entry_id, &res);
+        try fw.interface.flush();
+    }
+    if (cif_path) |cp| {
+        const f = try std.Io.Dir.cwd().createFile(io, cp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.io.struct_out.writeMmcif(&fw.interface, entry_id, &det_view);
+        try fw.interface.flush();
+    }
+    if (bcif_path) |bp| {
+        const bcif_bytes = try zpocket.io.struct_out.encodeBcif(allocator, entry_id, &det_view);
+        defer allocator.free(bcif_bytes);
+        const f = try std.Io.Dir.cwd().createFile(io, bp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try fw.interface.writeAll(bcif_bytes);
+        try fw.interface.flush();
+    }
+    if (vina_path) |vp| {
+        if (res.pockets.len > 0) {
+            const f = try std.Io.Dir.cwd().createFile(io, vp, .{});
+            defer f.close(io);
+            var buf: [4096]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            try zpocket.io.adapters.writeVinaBox(&fw.interface, res.pockets[0], 4.0);
+            try fw.interface.flush();
+        }
+    }
+    if (boltz_path) |bp| {
+        if (res.pockets.len > 0) {
+            const f = try std.Io.Dir.cwd().createFile(io, bp, .{});
+            defer f.close(io);
+            var buf: [16384]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            try zpocket.io.adapters.writeBoltzPocketYaml(&fw.interface, res.pockets[0], "L");
+            try fw.interface.flush();
+        }
+    }
+    if (mvsj_path) |mp| {
+        const f = try std.Io.Dir.cwd().createFile(io, mp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.io.adapters.writeMolViewSpec(&fw.interface, in_path, mvsjFormatForPath(in_path), res.pockets, top_k_opt orelse 5);
+        try fw.interface.flush();
     }
 }
 

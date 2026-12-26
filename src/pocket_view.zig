@@ -892,3 +892,129 @@ test "PocketViews + zpocket.inflate end-to-end (ProbeInflate, ablations, and exp
     try std.testing.expectEqual(zpocket.inflate.AblationMode.lrt, res_lrt.ablation);
     try std.testing.expectEqual(zpocket.inflate.LeverageWeighting.unit, res_lrt.leverage_weight);
 }
+
+test "PocketViews + zpocket.sasrank end-to-end (ligand, cryptic, pocket --method sasrank, determinism, exports)" {
+    const alloc = std.testing.allocator;
+    const cif_bytes = try buildSyntheticCavityMmcif(alloc);
+    defer alloc.free(cif_bytes);
+
+    var s = try structure_mod.parseBytes(alloc, "synth_cavity.cif", cif_bytes, .{ .skip_water = true });
+    defer s.deinit();
+
+    var views = try PocketViews.fromStructure(alloc, &s, .{});
+    defer views.deinit();
+    try std.testing.expect(views.coords_borrowed);
+
+    // 1. Unified `zbiokit pocket --method sasrank` path via `zpocket.detectPockets`.
+    const det_method = zpocket.model.DetectorKind.fromString("sasrank").?;
+    try std.testing.expectEqual(zpocket.model.DetectorKind.sasrank, det_method);
+    const det_scorer = zpocket.model.params.defaultScorerForDetector(det_method);
+    try std.testing.expectEqual(zpocket.model.ScorerKind.sasrank, det_scorer);
+    var det_res = try zpocket.detectPockets(alloc, views.detectionView(), views.sasaView(), .{
+        .detector = det_method,
+        .scorer = det_scorer,
+        .n_threads = 1,
+    });
+    defer det_res.deinit();
+    try std.testing.expectEqual(zpocket.model.DetectorKind.sasrank, det_res.detector);
+    try std.testing.expectEqual(zpocket.model.ScorerKind.sasrank, det_res.scorer);
+
+    // 2. Direct `zpocket.sasrank.runSasRank` with ligand profile: 1-thread vs 2-thread bit-identical JSON.
+    var lig_t1 = try zpocket.sasrank.runSasRank(alloc, views.detectionView(), views.sasaView(), .{
+        .profile = .ligand,
+        .enable_physics = false,
+        .n_threads = 1,
+    });
+    defer lig_t1.deinit();
+
+    var lig_t2 = try zpocket.sasrank.runSasRank(alloc, views.detectionView(), views.sasaView(), .{
+        .profile = .ligand,
+        .enable_physics = false,
+        .n_threads = 2,
+    });
+    defer lig_t2.deinit();
+
+    try std.testing.expectEqual(zpocket.sasrank.Profile.ligand, lig_t1.profile);
+    try std.testing.expect(!lig_t1.physics_enabled);
+    try std.testing.expect(lig_t1.n_sas_points > 0);
+    try std.testing.expect(lig_t1.residues.len > 0);
+
+    var json_t1: std.Io.Writer.Allocating = .init(alloc);
+    defer json_t1.deinit();
+    try zpocket.apps.sasrank.writeSasRankJson(&json_t1.writer, "SYNTH_CAVITY", &lig_t1);
+
+    var json_t2: std.Io.Writer.Allocating = .init(alloc);
+    defer json_t2.deinit();
+    try zpocket.apps.sasrank.writeSasRankJson(&json_t2.writer, "SYNTH_CAVITY", &lig_t2);
+
+    try std.testing.expectEqualStrings(json_t1.written(), json_t2.written());
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_t1.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("sasrank", parsed.value.object.get("detector").?.string);
+    try std.testing.expectEqualStrings("ligand", parsed.value.object.get("profile").?.string);
+    try std.testing.expectEqual(lig_t1.pockets.len, parsed.value.object.get("pockets").?.array.items.len);
+    try std.testing.expectEqual(lig_t1.residues.len, parsed.value.object.get("residues").?.array.items.len);
+
+    // JSONL, Parquet, mmCIF & BinaryCIF exports round-trip cleanly.
+    var jsonl_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer jsonl_aw.deinit();
+    try zpocket.apps.sasrank.writeSasRankJsonl(&jsonl_aw.writer, "SYNTH_CAVITY", &lig_t1);
+
+    var pq_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer pq_aw.deinit();
+    try zpocket.apps.sasrank.writeSasRankParquet(alloc, &pq_aw.writer, "SYNTH_CAVITY", &lig_t1);
+    var pf = try commons.io.parquet.ParquetFile.openSlice(alloc, pq_aw.written());
+    defer pf.deinit();
+    try std.testing.expectEqual(lig_t1.pockets.len, pf.numRows());
+
+    const det_view = lig_t1.asDetectionResult();
+    var cif_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cif_aw.deinit();
+    try zpocket.io.struct_out.writeMmcif(&cif_aw.writer, "SYNTH_CAVITY", &det_view);
+    try std.testing.expect(std.mem.indexOf(u8, cif_aw.written(), "_zpocket_meta.detector") != null);
+
+    const bcif_bytes = try zpocket.io.struct_out.encodeBcif(alloc, "SYNTH_CAVITY", &det_view);
+    defer alloc.free(bcif_bytes);
+    try std.testing.expect(commons.io.bcif.looksLike(bcif_bytes));
+
+    // 3. Cryptic-static profile end-to-end + determinism check.
+    var cryp_s1 = try zpocket.sasrank.runSasRank(alloc, views.detectionView(), views.sasaView(), .{
+        .profile = .cryptic,
+        .enable_physics = false,
+        .n_threads = 1,
+    });
+    defer cryp_s1.deinit();
+
+    var cryp_s2 = try zpocket.sasrank.runSasRank(alloc, views.detectionView(), views.sasaView(), .{
+        .profile = .cryptic,
+        .enable_physics = false,
+        .n_threads = 2,
+    });
+    defer cryp_s2.deinit();
+
+    try std.testing.expectEqual(zpocket.sasrank.Profile.cryptic, cryp_s1.profile);
+    try std.testing.expect(!cryp_s1.physics_enabled);
+    try std.testing.expectEqual(cryp_s1.n_sas_points, cryp_s2.n_sas_points);
+    try std.testing.expectEqual(cryp_s1.pockets.len, cryp_s2.pockets.len);
+    for (cryp_s1.point_probs, cryp_s2.point_probs) |p1, p2| {
+        try std.testing.expect(std.math.isFinite(p1) and p1 > 0.0 and p1 < 1.0);
+        try std.testing.expectEqual(p1, p2);
+    }
+
+    // 4. Cryptic-physics profile end-to-end check (CPU ENM + Top8000 rotamer channels).
+    var cryp_p = try zpocket.sasrank.runSasRank(alloc, views.detectionView(), views.sasaView(), .{
+        .profile = .cryptic,
+        .enable_physics = true,
+        .device = .cpu,
+        .n_threads = 2,
+    });
+    defer cryp_p.deinit();
+
+    try std.testing.expectEqual(zpocket.sasrank.Profile.cryptic, cryp_p.profile);
+    try std.testing.expect(cryp_p.physics_enabled);
+    try std.testing.expectEqual(cryp_s1.n_sas_points, cryp_p.n_sas_points);
+    for (cryp_p.point_probs) |p| {
+        try std.testing.expect(std.math.isFinite(p) and p > 0.0 and p < 1.0);
+    }
+}
