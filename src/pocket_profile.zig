@@ -356,6 +356,72 @@ const PkaCache = struct {
     }
 };
 
+const PkaSummary = struct {
+    n_ionizable: i32 = 0,
+    max_abs_dpka: f64 = 0.0,
+    mean_abs_dpka: f64 = 0.0,
+    max_dpka_desolv: f64 = 0.0,
+    n_dpka_gt1_5: i32 = 0,
+    activated_nuc_dpka: ?f64 = null,
+};
+
+/// PROPKA 3.5.1 emits sentinel values (`99.99` / `|ΔpKa| >= 25.0`) for completely
+/// buried or un-titratable residues; skip these when aggregating pocket pKa stats.
+fn isPropkaSentinel(pka: f64, model_pka: f64) bool {
+    if (!math.isFinite(pka) or !math.isFinite(model_pka)) return true;
+    if (@abs(pka) >= 90.0) return true;
+    const dpka = pka - model_pka;
+    if (!math.isFinite(dpka) or @abs(dpka) >= 25.0) return true;
+    return false;
+}
+
+fn aggregatePkaForLining(
+    entries: []const PkaEntry,
+    lining_residues: []const zpocket.model.candidate.ResidueRef,
+) PkaSummary {
+    var n_ion: i32 = 0;
+    var max_abs: f64 = 0.0;
+    var sum_abs: f64 = 0.0;
+    var max_desolv: f64 = 0.0;
+    var n_gt15: i32 = 0;
+    var best_nuc: ?f64 = null;
+
+    for (lining_residues) |lr| {
+        const lch = shortChain(lr.auth_asym_id.slice());
+        for (entries) |pe| {
+            if (pe.res_num != lr.auth_seq_id) continue;
+            if (!std.mem.eql(u8, &pe.chain, &lch)) continue;
+            if (pe.ins_code != lr.ins_code) continue;
+            if (isPropkaSentinel(pe.pka, pe.model_pka)) continue;
+            const dpka = pe.pka - pe.model_pka;
+            const ad = @abs(dpka);
+            n_ion += 1;
+            sum_abs += ad;
+            if (ad > max_abs) max_abs = ad;
+            if (math.isFinite(pe.desolvation) and @abs(pe.desolvation) > max_desolv) {
+                max_desolv = @abs(pe.desolvation);
+            }
+            if (ad > 1.5) n_gt15 += 1;
+            // Catalytic nucleophiles (CYS, TYR, LYS, HIS): most negative ΔpKa indicates activation.
+            const rt = std.mem.sliceTo(&pe.res_type, 0);
+            if (std.mem.eql(u8, rt, "CYS") or std.mem.eql(u8, rt, "TYR") or
+                std.mem.eql(u8, rt, "LYS") or std.mem.eql(u8, rt, "HIS"))
+            {
+                if (best_nuc == null or dpka < best_nuc.?) best_nuc = dpka;
+            }
+        }
+    }
+
+    return .{
+        .n_ionizable = n_ion,
+        .max_abs_dpka = if (n_ion > 0) max_abs else 0.0,
+        .mean_abs_dpka = if (n_ion > 0) sum_abs / @as(f64, @floatFromInt(n_ion)) else 0.0,
+        .max_dpka_desolv = if (n_ion > 0) max_desolv else 0.0,
+        .n_dpka_gt1_5 = n_gt15,
+        .activated_nuc_dpka = best_nuc,
+    };
+}
+
 const ThreeDiCache = struct {
     allocator: Allocator,
     /// Per Structure residue index `0..s.residueCount()-1` -> 3Di state `0..19` or `255` if invalid.
@@ -722,42 +788,13 @@ pub const StructureProfileHub = struct {
         // Axis 4b: PROPKA pKa shifts (when built with -Dpropka=true)
         if (self.pka_cache) |*pc| {
             out.pka_computed = true;
-            var n_ion: i32 = 0;
-            var max_abs: f64 = 0.0;
-            var sum_abs: f64 = 0.0;
-            var max_desolv: f64 = 0.0;
-            var n_gt15: i32 = 0;
-            var best_nuc: ?f64 = null;
-
-            for (rp.lining_residues) |lr| {
-                const lch = shortChain(lr.auth_asym_id.slice());
-                for (pc.entries) |pe| {
-                    if (pe.res_num != lr.auth_seq_id) continue;
-                    if (!std.mem.eql(u8, &pe.chain, &lch)) continue;
-                    if (pe.ins_code != lr.ins_code) continue;
-                    const dpka = pe.pka - pe.model_pka;
-                    if (!math.isFinite(dpka)) continue;
-                    const ad = @abs(dpka);
-                    n_ion += 1;
-                    sum_abs += ad;
-                    if (ad > max_abs) max_abs = ad;
-                    if (@abs(pe.desolvation) > max_desolv) max_desolv = @abs(pe.desolvation);
-                    if (ad > 1.5) n_gt15 += 1;
-                    // Catalytic nucleophiles (CYS, TYR, LYS, HIS): most negative ΔpKa indicates activation.
-                    const rt = std.mem.sliceTo(&pe.res_type, 0);
-                    if (std.mem.eql(u8, rt, "CYS") or std.mem.eql(u8, rt, "TYR") or
-                        std.mem.eql(u8, rt, "LYS") or std.mem.eql(u8, rt, "HIS"))
-                    {
-                        if (best_nuc == null or dpka < best_nuc.?) best_nuc = dpka;
-                    }
-                }
-            }
-            out.pka_n_ionizable = n_ion;
-            out.max_abs_dpka = if (n_ion > 0) max_abs else 0.0;
-            out.mean_abs_dpka = if (n_ion > 0) sum_abs / @as(f64, @floatFromInt(n_ion)) else 0.0;
-            out.max_dpka_desolv = if (n_ion > 0) max_desolv else 0.0;
-            out.n_dpka_gt1_5 = n_gt15;
-            out.activated_nuc_dpka = best_nuc;
+            const pka_sum = aggregatePkaForLining(pc.entries, rp.lining_residues);
+            out.pka_n_ionizable = pka_sum.n_ionizable;
+            out.max_abs_dpka = pka_sum.max_abs_dpka;
+            out.mean_abs_dpka = pka_sum.mean_abs_dpka;
+            out.max_dpka_desolv = pka_sum.max_dpka_desolv;
+            out.n_dpka_gt1_5 = pka_sum.n_dpka_gt1_5;
+            out.activated_nuc_dpka = pka_sum.activated_nuc_dpka;
         }
 
         // Axis 5: ENM Mechanics & Allostery (raw + within-protein Z-score & rank)
@@ -2808,4 +2845,74 @@ test "pocket_profile: SDF V2000 parser and residue spec parser" {
     try std.testing.expectEqualStrings("A_2", specs[1].chain);
     try std.testing.expectEqual(@as(i32, 150), specs[1].seq);
     try std.testing.expectEqual(@as(u8, 'A'), specs[2].ins_code);
+}
+
+test "pocket_profile: PROPKA sentinel residues (99.99 / |dpKa| >= 25 / non-finite) are ignored" {
+    const mkRes = struct {
+        fn make(ch: []const u8, seq: i32) zpocket.model.candidate.ResidueRef {
+            return .{
+                .auth_asym_id = zpocket.model.candidate.ShortStr.fromSlice(ch),
+                .auth_seq_id = seq,
+                .ins_code = 0,
+            };
+        }
+    }.make;
+    const mkPka = struct {
+        fn make(ch: []const u8, seq: i32, rt: []const u8, pka: f64, model_pka: f64, desolv: f64) PkaEntry {
+            var rt_buf: [4]u8 = @splat(0);
+            const n = @min(rt.len, 4);
+            @memcpy(rt_buf[0..n], rt[0..n]);
+            return .{
+                .chain = shortChain(ch),
+                .res_num = seq,
+                .ins_code = 0,
+                .res_type = rt_buf,
+                .pka = pka,
+                .model_pka = model_pka,
+                .desolvation = desolv,
+            };
+        }
+    }.make;
+
+    const lining = [_]zpocket.model.candidate.ResidueRef{
+        mkRes("A", 10),
+        mkRes("A", 20),
+        mkRes("A", 30),
+        mkRes("A", 40),
+        mkRes("A", 50),
+        mkRes("A", 60),
+        mkRes("A", 70),
+        mkRes("A", 80),
+    };
+
+    const entries = [_]PkaEntry{
+        // Valid ionizable residues:
+        mkPka("A", 10, "ASP", 5.8, 3.8, 1.4), // dpka = +2.0
+        mkPka("A", 20, "CYS", 6.5, 9.0, -1.9), // dpka = -2.5 (activated nucleophile)
+        // PROPKA 3.5.1 sentinel / non-finite residues that MUST be skipped:
+        mkPka("A", 30, "ASP", 99.99, 3.8, 95.0), // +99.99 sentinel (|pka| >= 90)
+        mkPka("A", 40, "CYS", -99.99, 9.0, -99.0), // -99.99 sentinel on nucleophile
+        mkPka("A", 50, "HIS", -20.0, 6.5, -26.5), // |dpka| = 26.5 >= 25.0 on nucleophile
+        mkPka("A", 60, "GLU", 35.0, 4.5, 30.0), // |dpka| = 30.5 >= 25.0
+        mkPka("A", 70, "TYR", math.nan(f64), 10.0, 0.0), // NaN pKa
+        mkPka("A", 80, "LYS", math.inf(f64), 10.5, 0.0), // +Inf pKa
+    };
+
+    const sum = aggregatePkaForLining(&entries, &lining);
+    try std.testing.expectEqual(@as(i32, 2), sum.n_ionizable);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), sum.max_abs_dpka, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.25), sum.mean_abs_dpka, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.9), sum.max_dpka_desolv, 1e-12);
+    try std.testing.expectEqual(@as(i32, 2), sum.n_dpka_gt1_5);
+    try std.testing.expect(sum.activated_nuc_dpka != null);
+    try std.testing.expectApproxEqAbs(@as(f64, -2.5), sum.activated_nuc_dpka.?, 1e-12);
+
+    // Pocket containing ONLY sentinel residues must cleanly yield zeroed stats & null nucleophile.
+    const only_sentinels = aggregatePkaForLining(entries[2..], &lining);
+    try std.testing.expectEqual(@as(i32, 0), only_sentinels.n_ionizable);
+    try std.testing.expectEqual(@as(f64, 0.0), only_sentinels.max_abs_dpka);
+    try std.testing.expectEqual(@as(f64, 0.0), only_sentinels.mean_abs_dpka);
+    try std.testing.expectEqual(@as(f64, 0.0), only_sentinels.max_dpka_desolv);
+    try std.testing.expectEqual(@as(i32, 0), only_sentinels.n_dpka_gt1_5);
+    try std.testing.expect(only_sentinels.activated_nuc_dpka == null);
 }
