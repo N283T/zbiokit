@@ -773,3 +773,122 @@ test "PocketViews + zpocket.dyn end-to-end (NMA ensemble, ranking, PRS, and expo
     try std.testing.expect(std.mem.indexOf(u8, boltz_aw.written(), "binder: L") != null);
     try std.testing.expect(std.mem.indexOf(u8, boltz_aw.written(), "- [A, ") != null);
 }
+
+test "PocketViews + zpocket.inflate end-to-end (ProbeInflate, ablations, and exports)" {
+    const alloc = std.testing.allocator;
+    const cif_bytes = try buildSyntheticCavityMmcif(alloc);
+    defer alloc.free(cif_bytes);
+
+    var s = try structure_mod.parseBytes(alloc, "synth_cavity.cif", cif_bytes, .{ .skip_water = true });
+    defer s.deinit();
+
+    var views = try PocketViews.fromStructure(alloc, &s, .{});
+    defer views.deinit();
+    try std.testing.expect(views.coords_borrowed);
+
+    const ip: zpocket.inflate.InflateParams = .{
+        .enm_kind = .auto,
+        .rtb_threshold = 600,
+        .n_modes = 8,
+        .target_dr = 1.5,
+        .ablation = .full,
+        .leverage_weight = .thermal,
+        .top_inflate_loci = 8,
+        .device = .cpu,
+        .n_threads = 2,
+        .compute_opened_conformation = true,
+        .compute_volume_map = true,
+        .volume_grid_spacing = 1.5,
+    };
+
+    var res = try zpocket.inflate.runInflate(alloc, views.detectionView(), ip);
+    defer res.deinit();
+
+    // --enm auto resolves to pfanm for N <= 600 residues and produces ranked inflatable sites.
+    try std.testing.expectEqual(zpocket.inflate.EnmKind.pfanm, res.enm_kind);
+    try std.testing.expectEqual(zpocket.inflate.AblationMode.full, res.ablation);
+    try std.testing.expectEqual(zpocket.inflate.LeverageWeighting.thermal, res.leverage_weight);
+    try std.testing.expect(res.sites.len >= 1);
+    try std.testing.expect(res.residues.len > 0);
+
+    for (res.sites, 0..) |st, si| {
+        try std.testing.expect(std.math.isFinite(st.inflate_score) and st.inflate_score > 0.0 and st.inflate_score < 1.0);
+        if (si > 0) {
+            try std.testing.expect(res.sites[si - 1].inflate_score >= st.inflate_score);
+        }
+    }
+
+    // JSON export
+    var json_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer json_aw.deinit();
+    try zpocket.apps.inflate.writeInflateJson(&json_aw.writer, "SYNTH_CAVITY", &res, ip);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_aw.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("pfanm", parsed.value.object.get("enm").?.string);
+    try std.testing.expectEqualStrings("full", parsed.value.object.get("ablation").?.string);
+    try std.testing.expectEqualStrings("thermal", parsed.value.object.get("leverage_weight").?.string);
+    try std.testing.expectEqual(res.sites.len, parsed.value.object.get("sites").?.array.items.len);
+    try std.testing.expectEqual(res.residues.len, parsed.value.object.get("residues").?.array.items.len);
+
+    // JSONL export
+    var jsonl_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer jsonl_aw.deinit();
+    try zpocket.apps.inflate.writeInflateJsonl(&jsonl_aw.writer, "SYNTH_CAVITY", &res);
+    try std.testing.expect(jsonl_aw.written().len > 0);
+
+    // Snappy Parquet export
+    var pq_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer pq_aw.deinit();
+    try zpocket.apps.inflate.writeInflateParquet(alloc, &pq_aw.writer, "SYNTH_CAVITY", res.sites);
+    var pf = try commons.io.parquet.ParquetFile.openSlice(alloc, pq_aw.written());
+    defer pf.deinit();
+    try std.testing.expectEqual(res.sites.len, pf.numRows());
+
+    // Volumetric MRC2014 inflate density map
+    const vm = res.volume_map.?;
+    var mrc_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer mrc_aw.deinit();
+    try zpocket.io.volume_out.writeScalarGridMrc(
+        alloc,
+        &mrc_aw.writer,
+        vm.grid.nx,
+        vm.grid.ny,
+        vm.grid.nz,
+        .{ @floatCast(vm.grid.origin[0]), @floatCast(vm.grid.origin[1]), @floatCast(vm.grid.origin[2]) },
+        @floatCast(vm.grid.spacing),
+        vm.inflate_density,
+    );
+    try std.testing.expect(mrc_aw.written().len > 1024);
+
+    // Opened-conformation mmCIF, Vina box, and Boltz-2 YAML (must keep label_asym_id = A!)
+    const sel_site = &res.sites[0];
+    const pk = sel_site.toPocketCandidate();
+
+    var cif_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cif_aw.deinit();
+    try zpocket.apps.inflate.writeOpenedInflateMmcif(&cif_aw.writer, "SYNTH_CAVITY", views.detectionView(), &res.top_opened.?, sel_site.*);
+    try std.testing.expect(std.mem.indexOf(u8, cif_aw.written(), "_zpocket_inflate_meta.site_id") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cif_aw.written(), "_atom_site.Cartn_x") != null);
+
+    var vina_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer vina_aw.deinit();
+    try zpocket.io.adapters.writeVinaBox(&vina_aw.writer, pk, 4.0);
+    try std.testing.expect(std.mem.indexOf(u8, vina_aw.written(), "center_x = ") != null);
+
+    var boltz_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer boltz_aw.deinit();
+    try zpocket.io.adapters.writeBoltzPocketYaml(&boltz_aw.writer, pk, "L");
+    try std.testing.expect(std.mem.indexOf(u8, boltz_aw.written(), "binder: L") != null);
+    try std.testing.expect(std.mem.indexOf(u8, boltz_aw.written(), "- [A, ") != null);
+
+    // Ablation + unit leverage weighting smoke check.
+    var ip_lrt = ip;
+    ip_lrt.ablation = .lrt;
+    ip_lrt.leverage_weight = .unit;
+    ip_lrt.compute_volume_map = false;
+    ip_lrt.compute_opened_conformation = false;
+    var res_lrt = try zpocket.inflate.runInflate(alloc, views.detectionView(), ip_lrt);
+    defer res_lrt.deinit();
+    try std.testing.expectEqual(zpocket.inflate.AblationMode.lrt, res_lrt.ablation);
+    try std.testing.expectEqual(zpocket.inflate.LeverageWeighting.unit, res_lrt.leverage_weight);
+}

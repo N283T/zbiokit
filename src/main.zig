@@ -36,7 +36,7 @@ const usage =
     \\  sasa       --input <file> [--points 100] [--probe 1.4] [--json]
     \\  surf       --input <file> [--probe 1.4] [--cell 0.2] [--threads N] [--mesh <out.ply|.obj|.glb>] [--mesh-step 0.3] [--hydrogens] [--water] [--json]
     \\  hyd        --input <file> --out <file> [--ph 7.0] [--no-opt]
-    \\  pocket     --input <file> [--dynamic] [--method alpha_sphere|castp|ligsite|pocketpicker|ghecom|kvfinder|autosite|sitemap|qsitefinder|topofield|consensus]
+    \\  pocket     --input <file> [--dynamic|--inflate] [--method alpha_sphere|castp|ligsite|pocketpicker|ghecom|kvfinder|autosite|sitemap|qsitefinder|topofield|consensus]
     \\             [--scorer auto|calibrated|fpocket|sitemap|autosite|geometric|druggability|energy|topofield] [--tunnels] [--top N] [--threads N]
     \\             [--json|--jsonl] [--csv <path>] [--parquet <path>] [--cif <path>] [--bcif <path>]
     \\             [--export-vina <path>] [--export-boltz <path>] [--export-mvsj <path>]
@@ -45,6 +45,11 @@ const usage =
     \\             [--device auto|metal|cuda|cpu] [--threads N] [--json|--jsonl] [--parquet <path>]
     \\             [--mrc-freq <path>] [--mrc-cryptic <path>] [--export-opened-cif <path>]
     \\             [--export-vina <path>] [--export-boltz <path>]
+    \\  inflate    --input <file> [--enm auto|pfanm|anm|rtb] [--modes K] [--target-dr A]
+    \\             [--ablation full|seeds|lrt|mechanics|rotamer] [--leverage-weight thermal|unit]
+    \\             [--max-inflate-loci N] [--device auto|metal|cuda|cpu] [--threads N]
+    \\             [--json|--jsonl] [--parquet <path>] [--mrc-inflate <path>]
+    \\             [--export-opened-cif <path>] [--export-vina <path>] [--export-boltz <path>]
     \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
     \\  pka        --input <file> [--json]   (requires -Dpropka=true)
     \\
@@ -178,6 +183,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdPocket(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "dynpocket")) {
         try cmdDynPocket(allocator, io, sub, out, errw);
+    } else if (std.mem.eql(u8, cmd, "inflate")) {
+        try cmdInflate(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "fixer")) {
         try cmdFixer(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "pka")) {
@@ -1398,6 +1405,7 @@ const pocket_usage =
     \\Options:
     \\  -i, --input <file>        Input structure (.pdb, .cif, .mmcif, .bcif [+ .gz/.zst/.lz4])
     \\  --dynamic                 Route to NMA-driven dynamic, cryptic & allosteric engine (same as `zbiokit dynpocket`)
+    \\  --inflate                 Route to ProbeInflate directed-LRT + rotamer cryptic engine (same as `zbiokit inflate`)
     \\  --method <name>           Detector: alpha_sphere (default), castp, ligsite, pocketpicker,
     \\                            ghecom, kvfinder, autosite, sitemap, qsitefinder, topofield, consensus
     \\  --scorer <name>           Scorer: auto (default -> calibrated/zscore), calibrated, fpocket,
@@ -1429,6 +1437,9 @@ fn cmdPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out: *s
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--dynamic")) {
             return cmdDynPocket(allocator, io, args, out, errw);
+        }
+        if (std.mem.eql(u8, arg, "--inflate")) {
+            return cmdInflate(allocator, io, args, out, errw);
         }
     }
 
@@ -1945,6 +1956,251 @@ fn cmdDynPocket(allocator: Allocator, io: std.Io, args: []const []const u8, out:
             pk_copy.id = sel_track.id;
             pk_copy.score = sel_track.score_max;
             try zpocket.io.adapters.writeBoltzPocketYaml(&fw.interface, pk_copy, "L");
+            try fw.interface.flush();
+        }
+    }
+}
+
+const inflate_usage =
+    \\Usage: zbiokit inflate --input <file> [options]
+    \\       zbiokit pocket --inflate --input <file> [options]
+    \\
+    \\  ProbeInflate: Single-Shot Directed-LRT + Mechanics + Zero-MD Top8000
+    \\  Side-Chain Rotamer Gate Cryptic Pocket Engine
+    \\  (zero-copy StructureView -> zpocket.inflate + znma.mechanics).
+    \\
+    \\Options:
+    \\  -i, --input <file>        Input structure (.pdb, .cif, .mmcif, .bcif [+ .gz/.zst/.lz4])
+    \\  --enm <kind>              Elastic network model: auto (default: pfanm <= 600 res,
+    \\                            rtb > 600 res), pfanm, anm, rtb
+    \\  --rtb-threshold <N>       Residue count threshold for --enm auto -> rtb (default: 600)
+    \\  --modes <K>               Lowest non-trivial modes for Leverage/DPA (default: 10)
+    \\  --target-dr <A>           Target Directed-LRT radial opening in A (default: 1.5)
+    \\  --ablation <mode>         Ablation mode: full (default), seeds, lrt, mechanics, rotamer
+    \\  --leverage-weight <w>     Binding leverage mode weighting: thermal (default) or unit
+    \\  --max-inflate-loci <N>    Top pre-ranked loci for single-shot physical inflation (default: 32)
+    \\  --device <dev>            NMA compute device: auto (default), metal, cuda, cpu
+    \\  --threads <N>             Worker threads for parallel locus inflation (default: CPU count)
+    \\  --grid-spacing <A>        Voxel spacing for --mrc-inflate (default: 1.0)
+    \\  --site <id>               1-based site ID for --export-vina/--export-boltz (default: 1)
+    \\  --top <N>                 Max sites in text summary (default: 10)
+    \\  -o, --out, --output <p>   Write primary output to file (default: stdout)
+    \\  --json                    Write full zpocket inflate JSON report
+    \\  --jsonl                   Write newline-delimited JSON (one record per site)
+    \\  --parquet <path>          Write Snappy-compressed Apache Parquet table of ranked sites
+    \\  --mrc-inflate <path>      Write 3D volumetric inflate_score density map (.mrc or .dx)
+    \\  --export-opened-cif <p>   Export exact single-shot LRT+Rotamer opened mmCIF (top site)
+    \\  --export-vina <path>      Write AutoDock Vina / GNINA box config (+4 A padding)
+    \\  --export-boltz <path>     Write Boltz-2 pocket constraints YAML
+    \\  -h, --help                Show this help message
+    \\
+;
+
+fn cmdInflate(allocator: Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, errw: *std.Io.Writer) !void {
+    var input: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var parquet_path: ?[]const u8 = null;
+    var mrc_inflate_path: ?[]const u8 = null;
+    var opened_cif_path: ?[]const u8 = null;
+    var vina_path: ?[]const u8 = null;
+    var boltz_path: ?[]const u8 = null;
+    var emit_json = false;
+    var emit_jsonl = false;
+    var top_k_opt: ?usize = null;
+    var selected_site_id: u32 = 1;
+    var n_threads: u32 = 0;
+
+    var ip: zpocket.inflate.InflateParams = .{};
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try out.writeAll(inflate_usage);
+            return;
+        } else if (std.mem.eql(u8, arg, "--inflate")) {
+            continue;
+        } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "--output")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--enm")) {
+            const v = try argVal(args, &i);
+            ip.enm_kind = zpocket.inflate.EnmKind.fromString(v) orelse {
+                try errw.print("error: unknown --enm '{s}' (expected auto, pfanm, anm, or rtb)\n", .{v});
+                return error.InvalidEnm;
+            };
+        } else if (std.mem.eql(u8, arg, "--rtb-threshold")) {
+            ip.rtb_threshold = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (ip.rtb_threshold == 0) return error.InvalidRtbThreshold;
+        } else if (std.mem.eql(u8, arg, "--modes")) {
+            ip.n_modes = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (ip.n_modes == 0) return error.InvalidModes;
+        } else if (std.mem.eql(u8, arg, "--target-dr")) {
+            ip.target_dr = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--ablation")) {
+            const v = try argVal(args, &i);
+            ip.ablation = zpocket.inflate.AblationMode.fromString(v) orelse {
+                try errw.print("error: unknown --ablation '{s}' (expected full, seeds, lrt, mechanics, or rotamer)\n", .{v});
+                return error.InvalidAblation;
+            };
+        } else if (std.mem.eql(u8, arg, "--leverage-weight")) {
+            const v = try argVal(args, &i);
+            ip.leverage_weight = zpocket.inflate.LeverageWeighting.parse(v) orelse {
+                try errw.print("error: unknown --leverage-weight '{s}' (expected thermal or unit)\n", .{v});
+                return error.InvalidLeverageWeight;
+            };
+        } else if (std.mem.eql(u8, arg, "--max-inflate-loci")) {
+            ip.top_inflate_loci = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            const v = try argVal(args, &i);
+            ip.device = zpocket.inflate.DeviceKind.parse(v) orelse {
+                try errw.print("error: unknown --device '{s}' (expected auto, metal, cuda, or cpu)\n", .{v});
+                return error.InvalidDevice;
+            };
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            n_threads = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (n_threads == 0) return error.InvalidThreads;
+        } else if (std.mem.eql(u8, arg, "--grid-spacing")) {
+            ip.volume_grid_spacing = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, arg, "--site")) {
+            selected_site_id = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+            if (selected_site_id == 0) return error.InvalidSiteId;
+        } else if (std.mem.eql(u8, arg, "--top")) {
+            top_k_opt = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            emit_json = true;
+            emit_jsonl = false;
+        } else if (std.mem.eql(u8, arg, "--jsonl")) {
+            emit_jsonl = true;
+            emit_json = false;
+        } else if (std.mem.eql(u8, arg, "--parquet")) {
+            parquet_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--mrc-inflate")) {
+            mrc_inflate_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-opened-cif")) {
+            opened_cif_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-vina")) {
+            vina_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, arg, "--export-boltz")) {
+            boltz_path = try argVal(args, &i);
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try errw.print("error: unknown inflate option '{s}'\n", .{arg});
+            return error.UnknownOption;
+        } else if (input == null) {
+            input = arg;
+        } else {
+            try errw.print("error: unexpected positional argument '{s}'\n", .{arg});
+            return error.UnexpectedArgument;
+        }
+    }
+
+    const in_path = input orelse return error.MissingInput;
+    ip.n_threads = if (n_threads == 0) @intCast(std.Thread.getCpuCount() catch 1) else n_threads;
+    ip.compute_volume_map = (mrc_inflate_path != null);
+    ip.compute_opened_conformation = (opened_cif_path != null);
+    try ip.validate();
+
+    var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .skip_water = true });
+    defer s.deinit();
+    var views = try zbiokit.pocket_view.PocketViews.fromStructure(allocator, &s, .{});
+    defer views.deinit();
+
+    var res = try zpocket.inflate.runInflate(allocator, views.detectionView(), ip);
+    defer res.deinit();
+    const entry_id = zpocket.io.loader.extractEntryId(in_path);
+
+    // 1. Primary output (--json, --jsonl, or human-readable summary).
+    {
+        var out_file: ?std.Io.File = null;
+        defer if (out_file) |f| f.close(io);
+        if (out_path) |op| out_file = try std.Io.Dir.cwd().createFile(io, op, .{});
+        var file_buf: [65536]u8 = undefined;
+        var fw = if (out_file) |f| f.writerStreaming(io, &file_buf) else undefined;
+        const w: *std.Io.Writer = if (out_file != null) &fw.interface else out;
+
+        if (emit_json) {
+            try zpocket.apps.inflate.writeInflateJson(w, entry_id, &res, ip);
+        } else if (emit_jsonl) {
+            try zpocket.apps.inflate.writeInflateJsonl(w, entry_id, &res);
+        } else {
+            const show = @min(top_k_opt orelse 10, res.sites.len);
+            try w.print("zpocket inflate ({s}/{s}/{s}, res={d}, modes={d}, device={s}): ranked {d} site(s)\n", .{
+                res.enm_kind.name(),
+                res.ablation.name(),
+                res.leverage_weight.name(),
+                res.n_residues,
+                res.n_modes_solved,
+                res.device_used.name(),
+                res.sites.len,
+            });
+            for (res.sites[0..show]) |st| {
+                try w.print(
+                    "  #{d}: inflate={d:.3} lrt={d:.3} lev={d:.3} dpa={d:.3} rot={d:.3} hydro={d:.3} dv={d:.1} A^3 gates={d} res={d}\n",
+                    .{
+                        st.id,
+                        st.inflate_score,
+                        st.lrt_score,
+                        st.leverage_score,
+                        st.dpa_score,
+                        st.rotamer_score,
+                        st.hydro_gain_score,
+                        st.dv_total,
+                        st.rotamer_patch.n_moves,
+                        st.lining_residues.len,
+                    },
+                );
+            }
+        }
+        if (out_file != null) try w.flush();
+    }
+
+    // 2. Optional Parquet table.
+    if (parquet_path) |pp| {
+        const f = try std.Io.Dir.cwd().createFile(io, pp, .{});
+        defer f.close(io);
+        var buf: [65536]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zpocket.apps.inflate.writeInflateParquet(allocator, &fw.interface, entry_id, res.sites);
+        try fw.interface.flush();
+    }
+
+    // 3. Optional 3D volumetric `--mrc-inflate` density map (.mrc or .dx).
+    if (res.volume_map) |vm| {
+        if (mrc_inflate_path) |mp| {
+            try writeDynVolumetricMap(allocator, io, mp, vm.grid, vm.inflate_density);
+        }
+    }
+
+    // 4. Optional opened-conformation mmCIF, Vina box, and Boltz-2 YAML exports.
+    if (res.sites.len > 0) {
+        if (opened_cif_path) |ocp| {
+            if (res.top_opened) |*op| {
+                const f = try std.Io.Dir.cwd().createFile(io, ocp, .{});
+                defer f.close(io);
+                var buf: [65536]u8 = undefined;
+                var fw = f.writerStreaming(io, &buf);
+                try zpocket.apps.inflate.writeOpenedInflateMmcif(&fw.interface, entry_id, views.detectionView(), op, res.sites[0]);
+                try fw.interface.flush();
+            }
+        }
+        const site_idx: usize = @min(@as(usize, selected_site_id - 1), res.sites.len - 1);
+        const sel_site = &res.sites[site_idx];
+        const pk = sel_site.toPocketCandidate();
+        if (vina_path) |vp| {
+            const f = try std.Io.Dir.cwd().createFile(io, vp, .{});
+            defer f.close(io);
+            var buf: [4096]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            try zpocket.io.adapters.writeVinaBox(&fw.interface, pk, 4.0);
+            try fw.interface.flush();
+        }
+        if (boltz_path) |bp| {
+            const f = try std.Io.Dir.cwd().createFile(io, bp, .{});
+            defer f.close(io);
+            var buf: [16384]u8 = undefined;
+            var fw = f.writerStreaming(io, &buf);
+            try zpocket.io.adapters.writeBoltzPocketYaml(&fw.interface, pk, "L");
             try fw.interface.flush();
         }
     }
