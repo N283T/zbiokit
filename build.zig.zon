@@ -17,8 +17,8 @@
             .hash = "zhyd-0.6.0-1dfSSTL-FwBvFHnsTXHYhLpUdkX2KvksNz0bZ_SIh3op",
         },
         .zpocket = .{
-            // Development path override; pin to merged git commit before opening PR.
-            .path = "../zpocket",
+            .url = "git+https://github.com/N283T/zpocket.git#ba369fd226e8e245c94da5d31c740c328f2da59a",
+            .hash = "zpocket-0.2.0-Affp7gyvJgCXsrkFGgVDvBN5dtDcSydo1HQd-Idtfb-x",
         },
         .zfixer = .{
             .url = "git+https://github.com/N283T/zfixer.git#a7e7f1c32362b1bedbaae3182203a5b37fd067a9",
