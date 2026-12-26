@@ -17,8 +17,8 @@
             .hash = "zhyd-0.6.0-1dfSSTL-FwBvFHnsTXHYhLpUdkX2KvksNz0bZ_SIh3op",
         },
         .zpocket = .{
-            .url = "git+https://github.com/N283T/zpocket.git#2079d9d7d94a54abbed6355cbceee6c68305c5f5",
-            .hash = "zpocket-0.2.0-Affp7kPYJACM1CP7nzHoTTyD7Rwq9nKgoTiOCms2EIPD",
+            // Development path override; pin to merged git commit before opening PR.
+            .path = "../zpocket",
         },
         .zfixer = .{
             .url = "git+https://github.com/N283T/zfixer.git#a7e7f1c32362b1bedbaae3182203a5b37fd067a9",
@@ -36,6 +36,14 @@
             .url = "git+https://github.com/N283T/zpropka.git#4d56508d429a69ea674be2a3d6b2b76c8e5441f3",
             .hash = "zpropka-0.0.1-otrhZy6bAwD4bQuoXo0DM-_j-P4RhLIpCqHSzmtwoc_j",
             .lazy = true,
+        },
+        .zgbsa = .{
+            .url = "git+https://github.com/N283T/zgbsa.git#4dc3de124c3e433173d5bc2406c819f78725a576",
+            .hash = "zgbsa-0.1.0-MLSMRqT_AgDsXccsvp0OKycGtXWY_VxqxdlVj_bu1xu6",
+        },
+        .z3di = .{
+            .url = "git+https://github.com/N283T/z3di.git#95865c78de7971357f71642c5a618e70f5b22f55",
+            .hash = "z3di-0.1.0-Gcgvj8fuAwCh50dSOsXl_x6kl02hgR3ILEwlIRsMGJuo",
         },
     },
     .paths = .{

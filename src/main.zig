@@ -9,6 +9,8 @@ const zsurf = @import("zsurf");
 const zhyd = @import("zhyd");
 const zpocket = @import("zpocket");
 const zfixer = @import("zfixer");
+const z3di = zbiokit.fold3di;
+const zgbsa = zbiokit.gbsa;
 const build_options = @import("zbiokit_options");
 
 const usage =
@@ -54,6 +56,14 @@ const usage =
     \\             [--model <path.json>] [--point-threshold <f64>] [--top N] [--threads N]
     \\             [--format table|json|jsonl|csv] [--json|--jsonl] [--csv <path>] [--parquet <path>]
     \\             [--out-cif <path>] [--bcif <path>] [--export-vina <path>] [--export-boltz <path>] [--export-mvsj <path>]
+    \\  pocket-profile <structure> [--mode denovo|ligand|residues|both] [--cutoff 4.5] [--cutoff2 6.0]
+    \\             [--method alpha_sphere|topofield|sasrank|castp|consensus] [--top N]
+    \\             [--ligand-file <cif|pdb|sdf>] [--ligand-chain <C> --ligand-resseq <N>]
+    \\             [--residues <A:42,A:45,...>] [--batch <manifest.jsonl>]
+    \\             [--with-nma] [--with-gbsa] [--with-pka] [--with-surf] [--with-3di] [--3di-weights <dir>]
+    \\             [--with-sasrank|--no-sasrank] [--with-inflate] [--all-axes] [--threads N]
+    \\             [--format json|jsonl|csv|parquet] [--json|--jsonl] [--out <path>] [--csv <path>] [--parquet <path>]
+    \\             [--export-fgw-cloud <path.csv|.jsonl>] [--export-fgw-dir <dir>]
     \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
     \\  pka        --input <file> [--json]   (requires -Dpropka=true)
     \\
@@ -191,6 +201,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdInflate(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "sasrank")) {
         try cmdSasRank(allocator, io, sub, out, errw);
+    } else if (std.mem.eql(u8, cmd, "pocket-profile")) {
+        try cmdPocketProfile(allocator, io, init.environ_map, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "fixer")) {
         try cmdFixer(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "pka")) {
@@ -2525,6 +2537,279 @@ fn cmdSasRank(allocator: Allocator, io: std.Io, args: []const []const u8, out: *
         var fw = f.writerStreaming(io, &buf);
         try zpocket.io.adapters.writeMolViewSpec(&fw.interface, in_path, mvsjFormatForPath(in_path), res.pockets, top_k_opt orelse 5);
         try fw.interface.flush();
+    }
+}
+
+fn cmdPocketProfile(
+    allocator: Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    args: []const []const u8,
+    out: *std.Io.Writer,
+    errw: *std.Io.Writer,
+) !void {
+    const pp = zbiokit.pocket_profile;
+    var input: ?[]const u8 = null;
+    var batch_path: ?[]const u8 = null;
+    var ligand_file: ?[]const u8 = null;
+    var ligand_chain: ?[]const u8 = null;
+    var ligand_resseq: ?i32 = null;
+    var residues_str: ?[]const u8 = null;
+    var pocket_id_opt: ?[]const u8 = null;
+    var pocket_class_opt: ?[]const u8 = null;
+
+    var mode_explicit = false;
+    var opts: pp.ProfileOptions = .{};
+    var weights_dir_opt: ?[]const u8 = null;
+    var all_axes = false;
+
+    var format: pp.OutputFormat = .json;
+    var out_path: ?[]const u8 = null;
+    var csv_path: ?[]const u8 = null;
+    var parquet_path: ?[]const u8 = null;
+    var fgw_cloud_path: ?[]const u8 = null;
+    var fgw_dir_path: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--input") or std.mem.eql(u8, a, "-i")) {
+            input = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--batch")) {
+            batch_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--mode")) {
+            const v = try argVal(args, &i);
+            opts.mode = pp.Mode.parse(v) orelse {
+                try errw.print("Unknown --mode: {s} (expected denovo|ligand|residues|both)\n", .{v});
+                return error.InvalidArgument;
+            };
+            mode_explicit = true;
+        } else if (std.mem.eql(u8, a, "--cutoff")) {
+            opts.cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, a, "--cutoff2")) {
+            opts.secondary_cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, a, "--cutoffs")) {
+            const v = try argVal(args, &i);
+            var it = std.mem.tokenizeScalar(u8, v, ',');
+            if (it.next()) |c1| opts.cutoff = try std.fmt.parseFloat(f64, c1);
+            if (it.next()) |c2| opts.secondary_cutoff = try std.fmt.parseFloat(f64, c2);
+        } else if (std.mem.eql(u8, a, "--method")) {
+            const v = try argVal(args, &i);
+            opts.denovo_method = zpocket.model.DetectorKind.fromString(v) orelse {
+                try errw.print("Unknown --method: {s}\n", .{v});
+                return error.InvalidArgument;
+            };
+        } else if (std.mem.eql(u8, a, "--top")) {
+            opts.top_n = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--ligand-file")) {
+            ligand_file = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--ligand-chain")) {
+            ligand_chain = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--ligand-resseq")) {
+            ligand_resseq = try std.fmt.parseInt(i32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--residues")) {
+            residues_str = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--pocket-id")) {
+            pocket_id_opt = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--pocket-class")) {
+            pocket_class_opt = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--with-nma")) {
+            opts.with_nma = true;
+        } else if (std.mem.eql(u8, a, "--with-gbsa")) {
+            opts.with_gbsa = true;
+        } else if (std.mem.eql(u8, a, "--with-pka")) {
+            opts.with_pka = true;
+        } else if (std.mem.eql(u8, a, "--with-surf")) {
+            opts.with_surf = true;
+        } else if (std.mem.eql(u8, a, "--with-3di")) {
+            opts.with_3di = true;
+        } else if (std.mem.eql(u8, a, "--3di-weights")) {
+            weights_dir_opt = try argVal(args, &i);
+            opts.with_3di = true;
+        } else if (std.mem.eql(u8, a, "--with-sasrank")) {
+            opts.with_sasrank = true;
+        } else if (std.mem.eql(u8, a, "--no-sasrank")) {
+            opts.with_sasrank = false;
+        } else if (std.mem.eql(u8, a, "--sasrank-physics")) {
+            opts.sasrank_physics = true;
+            opts.with_sasrank = true;
+        } else if (std.mem.eql(u8, a, "--with-inflate")) {
+            opts.with_inflate = true;
+        } else if (std.mem.eql(u8, a, "--no-topo")) {
+            opts.with_topo = false;
+            opts.with_tunnels = false;
+        } else if (std.mem.eql(u8, a, "--no-tunnels")) {
+            opts.with_tunnels = false;
+        } else if (std.mem.eql(u8, a, "--all-axes")) {
+            all_axes = true;
+            opts.with_topo = true;
+            opts.with_tunnels = true;
+            opts.with_nma = true;
+            opts.with_gbsa = true;
+            opts.with_surf = true;
+            opts.with_sasrank = true;
+            opts.with_inflate = true;
+            opts.with_3di = true;
+            if (build_options.propka) opts.with_pka = true;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            const v = try argVal(args, &i);
+            opts.gbsa_device = zgbsa.obc2.DeviceMode.parse(v) orelse return error.InvalidArgument;
+            opts.nma_device = zpocket.dyn.DeviceKind.parse(v) orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "-t")) {
+            opts.n_threads = try std.fmt.parseInt(u32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--format")) {
+            const v = try argVal(args, &i);
+            format = pp.OutputFormat.parse(v) orelse {
+                try errw.print("Unknown --format: {s} (expected json|jsonl|csv|parquet)\n", .{v});
+                return error.InvalidArgument;
+            };
+        } else if (std.mem.eql(u8, a, "--json")) {
+            format = .json;
+        } else if (std.mem.eql(u8, a, "--jsonl")) {
+            format = .jsonl;
+        } else if (std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "-o")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--csv")) {
+            csv_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--parquet")) {
+            parquet_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--export-fgw-cloud")) {
+            fgw_cloud_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--export-fgw-dir")) {
+            fgw_dir_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--fgw-max-points")) {
+            opts.fgw_max_points = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (input == null and batch_path == null) {
+            input = a;
+        } else {
+            try errw.print("Unknown pocket-profile option: {s}\n", .{a});
+            return error.InvalidArgument;
+        }
+    }
+
+    if (opts.with_pka and !build_options.propka) {
+        try errw.writeAll("warning: --with-pka requested, but zbiokit was built without -Dpropka=true (LGPL-2.1 zpropka); PROPKA fields will be null.\n");
+        opts.with_pka = false;
+    }
+
+    // Load Foldseek 3Di weights once if requested.
+    var loaded_3di: ?z3di.model_params.ModelParams = null;
+    if (opts.with_3di) {
+        const wdir: []u8 = if (weights_dir_opt) |wd|
+            try allocator.dupe(u8, wd)
+        else
+            z3di.model_params.defaultWeightsDir(allocator, environ) catch try allocator.dupe(u8, "");
+        defer allocator.free(wdir);
+
+        if (wdir.len > 0) {
+            loaded_3di = z3di.model_params.loadFromDir(allocator, io, wdir) catch |err| blk: {
+                if (!all_axes) {
+                    try errw.print("warning: could not load 3Di weights from '{s}' ({any}); 3Di fields will be null.\n", .{ wdir, err });
+                }
+                break :blk null;
+            };
+        }
+        if (loaded_3di) |*m| {
+            opts.weights_3di = &m.encoder;
+        } else {
+            opts.with_3di = false;
+        }
+    }
+
+    // Execute either batch manifest mode or single-structure mode.
+    const profiles = if (batch_path) |bp| blk: {
+        break :blk try pp.runBatchManifest(allocator, io, bp, opts, fgw_dir_path);
+    } else blk: {
+        const in_path = input orelse return error.MissingInput;
+
+        if (!mode_explicit) {
+            if (ligand_file != null or (ligand_chain != null and ligand_resseq != null)) {
+                opts.mode = .ligand;
+            } else if (residues_str != null) {
+                opts.mode = .residues;
+            } else {
+                opts.mode = .denovo;
+            }
+        }
+
+        var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .include_hetatm = true, .skip_water = true });
+        defer s.deinit();
+
+        var lig_coords: [][3]f64 = &.{};
+        defer if (lig_coords.len > 0) allocator.free(lig_coords);
+        if (ligand_file) |lf| {
+            lig_coords = try pp.loadLigandFile(allocator, io, lf);
+        } else if (ligand_chain != null and ligand_resseq != null) {
+            lig_coords = try pp.extractLigandFromStructure(allocator, &s, ligand_chain.?, ligand_resseq.?);
+        }
+
+        var res_specs: []zpocket.describe.region.ResidueSpec = &.{};
+        defer if (res_specs.len > 0) allocator.free(res_specs);
+        if (residues_str) |rs| {
+            res_specs = try pp.parseResidueList(allocator, rs);
+        }
+
+        const stem = std.fs.path.stem(commons.io.compress.stripExtension(in_path));
+        break :blk try pp.profileStructure(allocator, io, &s, .{
+            .entry_id = stem,
+            .pocket_id = pocket_id_opt orelse stem,
+            .pocket_class = pocket_class_opt orelse "",
+            .ligand_coords = lig_coords,
+            .residues = res_specs,
+        }, opts, fgw_cloud_path);
+    };
+    defer {
+        for (profiles) |*p| p.deinit();
+        allocator.free(profiles);
+    }
+
+    // Secondary explicit file outputs (--csv, --parquet).
+    if (csv_path) |cp| {
+        const f = try std.Io.Dir.cwd().createFile(io, cp, .{});
+        defer f.close(io);
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try pp.writeCsv(&fw.interface, profiles);
+        try fw.interface.flush();
+    }
+    if (parquet_path) |pq| {
+        const f = try std.Io.Dir.cwd().createFile(io, pq, .{});
+        defer f.close(io);
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try pp.writeParquet(allocator, &fw.interface, profiles);
+        try fw.interface.flush();
+    }
+
+    // Primary output (--out or stdout).
+    if (out_path) |op| {
+        const eff_fmt: pp.OutputFormat = if (std.ascii.endsWithIgnoreCase(op, ".parquet"))
+            .parquet
+        else if (std.ascii.endsWithIgnoreCase(op, ".csv"))
+            .csv
+        else if (std.ascii.endsWithIgnoreCase(op, ".jsonl") or std.ascii.endsWithIgnoreCase(op, ".ndjson"))
+            .jsonl
+        else
+            format;
+
+        const f = try std.Io.Dir.cwd().createFile(io, op, .{});
+        defer f.close(io);
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        switch (eff_fmt) {
+            .json => try pp.writeJson(&fw.interface, profiles),
+            .jsonl => try pp.writeJsonl(&fw.interface, profiles),
+            .csv => try pp.writeCsv(&fw.interface, profiles),
+            .parquet => try pp.writeParquet(allocator, &fw.interface, profiles),
+        }
+        try fw.interface.flush();
+    } else if (csv_path == null and parquet_path == null) {
+        switch (format) {
+            .json => try pp.writeJson(out, profiles),
+            .jsonl => try pp.writeJsonl(out, profiles),
+            .csv => try pp.writeCsv(out, profiles),
+            .parquet => try pp.writeParquet(allocator, out, profiles),
+        }
     }
 }
 

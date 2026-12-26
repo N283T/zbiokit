@@ -60,6 +60,18 @@ pub fn build(b: *std.Build) void {
     });
     const zsurf_mod = zsurf_dep.module("zsurf");
 
+    const zgbsa_dep = b.dependency("zgbsa", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zgbsa_mod = zgbsa_dep.module("zgbsa");
+
+    const z3di_dep = b.dependency("z3di", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const z3di_mod = z3di_dep.module("z3di");
+
     const lib_mod = b.addModule("zbiokit", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -72,6 +84,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zfixer", .module = zfixer_mod },
             .{ .name = "zchem", .module = zchem_mod },
             .{ .name = "zsurf", .module = zsurf_mod },
+            .{ .name = "zgbsa", .module = zgbsa_mod },
+            .{ .name = "z3di", .module = z3di_mod },
             .{ .name = "zbiokit_options", .module = options_mod },
         },
     });
