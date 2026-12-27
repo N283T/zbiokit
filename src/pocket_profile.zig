@@ -1205,21 +1205,95 @@ fn computePkaCache(allocator: Allocator, s: *const Structure) !?PkaCache {
     if (!build_options.propka) return null;
     const zpropka = @import("zpropka");
 
-    // Serialize receptor-only polymer atoms (exclude HETATM ligands and waters) so
-    // Layer 1 PROPKA pKa shifts remain strictly receptor-only on holo complexes.
+    // Serialize strictly protein amino-acid residues (exclude HETATM ligands, waters,
+    // UNK, and RNA/DNA polymers so PROPKA never misclassifies nucleic-acid chains as
+    // giant HETATM ligands).
     const keep = try allocator.alloc(bool, s.residueCount());
     defer allocator.free(keep);
-    var any_rec = false;
+    var n_kept: usize = 0;
     for (0..s.residueCount()) |r| {
-        const ok = !s.res_is_hetatm[r] and !structure_mod.isWater(s.resCompId(r));
+        const comp = s.resCompId(r);
+        const ok = !s.res_is_hetatm[r] and
+            structure_mod.isStandardAminoAcid(comp) and
+            !std.ascii.eqlIgnoreCase(comp, "UNK");
         keep[r] = ok;
-        if (ok) any_rec = true;
+        if (ok) n_kept += 1;
     }
-    if (!any_rec) return null;
+    if (n_kept == 0 or n_kept > 3000) return null;
     var rec_only = try s.sliceResidues(allocator, keep);
     defer rec_only.deinit();
 
-    const pdb_bytes = try rec_only.toPdbBytes(allocator);
+    // Guard against unphysical steric-collision cliques (e.g. overlapping symmetry
+    // copies or corrupted coordinates where an atom has >= 6 heavy-atom neighbors
+    // within 1.95 A): PROPKA's distance-based bond perception + recursive ring DFS
+    // (`identifyRing`, depth 10) becomes exponential on such cliques, and pKa values
+    // on colliding coordinates are physically meaningless.
+    {
+        var heavy_coords: std.ArrayList([3]f64) = .empty;
+        defer heavy_coords.deinit(allocator);
+        try heavy_coords.ensureTotalCapacity(allocator, rec_only.atomCount());
+        for (0..rec_only.atomCount()) |ai| {
+            if (structure_mod.isHydrogenElement(rec_only.atomElement(ai))) continue;
+            heavy_coords.appendAssumeCapacity(.{ rec_only.x[ai], rec_only.y[ai], rec_only.z[ai] });
+        }
+        if (heavy_coords.items.len >= 6) {
+            var grid_opt = try commons.spatial.Grid.init(allocator, heavy_coords.items, 1.95);
+            defer if (grid_opt) |*g| g.deinit(allocator);
+            const r2: f64 = 1.95 * 1.95;
+            if (grid_opt) |*g| {
+                for (heavy_coords.items, 0..) |p, idx| {
+                    var deg: u32 = 0;
+                    if (g.neighbors(p)) |nit_val| {
+                        var nit = nit_val;
+                        while (nit.next()) |j| {
+                            if (j == idx) continue;
+                            const q = heavy_coords.items[j];
+                            const dx = p[0] - q[0];
+                            const dy = p[1] - q[1];
+                            const dz = p[2] - q[2];
+                            if (dx * dx + dy * dy + dz * dz <= r2) {
+                                deg += 1;
+                                if (deg >= 6) return null;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Bijectively remap distinct multi-character chain IDs (e.g. `AA`, `AB`, `A_2`)
+    // to unique single-character PDB chain IDs so fixed-column PDB serialization
+    // never merges distinct chains onto the same chain letter.
+    const pdb_chain_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    var orig_chains: [62][8]u8 = undefined;
+    var n_chains_mapped: usize = 0;
+    var rev_map: [256]u8 = @splat(255);
+
+    const res_chain_chars = try allocator.alloc(u8, rec_only.residueCount());
+    defer allocator.free(res_chain_chars);
+
+    for (0..rec_only.residueCount()) |r| {
+        const sc = shortChain(rec_only.resAuthChainId(r));
+        var found: ?usize = null;
+        for (0..n_chains_mapped) |ci| {
+            if (std.mem.eql(u8, &orig_chains[ci], &sc)) {
+                found = ci;
+                break;
+            }
+        }
+        const idx = found orelse blk: {
+            if (n_chains_mapped >= pdb_chain_alphabet.len) return null;
+            const ni = n_chains_mapped;
+            orig_chains[ni] = sc;
+            rev_map[pdb_chain_alphabet[ni]] = @intCast(ni);
+            n_chains_mapped += 1;
+            break :blk ni;
+        };
+        res_chain_chars[r] = pdb_chain_alphabet[idx];
+    }
+
+    const pdb_bytes = try rec_only.toPdbBytesWithChainMap(allocator, res_chain_chars);
     defer allocator.free(pdb_bytes);
 
     var pred = zpropka.api.predictPdb(allocator, pdb_bytes, "inmem", .{}) catch return null;
@@ -1233,8 +1307,12 @@ fn computePkaCache(allocator: Allocator, s: *const Structure) !?PkaCache {
         const rt_len = @min(g.residue_type.len, 4);
         @memcpy(rt_buf[0..rt_len], g.residue_type[0..rt_len]);
         const ic: u8 = if (g.icode.len > 0) g.icode[0] else 0;
+        const orig_ch: [8]u8 = if (g.chain_id.len > 0 and rev_map[g.chain_id[0]] < n_chains_mapped)
+            orig_chains[rev_map[g.chain_id[0]]]
+        else
+            shortChain(g.chain_id);
         try list.append(allocator, .{
-            .chain = shortChain(g.chain_id),
+            .chain = orig_ch,
             .res_num = @intCast(g.res_num),
             .ins_code = ic,
             .res_type = rt_buf,
@@ -3124,6 +3202,8 @@ pub fn profileStructure(
             }
         } else {
             sl.deinit();
+            // Never fall back to full-complex hub on large assemblies when local-shell was requested
+            if (full_n_protein_res > 500) return &.{};
         }
     }
 
@@ -3786,8 +3866,8 @@ fn processGroup(
                     }
                     prof_opt = p;
                 } else |_| {}
-            } else {
-                // Tiny receptor or sparse shell fallback -> full hub
+            } else if (full_n_protein_res <= 500) {
+                // Tiny receptor fallback -> full hub (never fall back on large assemblies!)
                 if (shared_full_hub == null) {
                     shared_full_hub = StructureProfileHub.init(allocator, &s, opts) catch continue;
                 }
@@ -3796,6 +3876,7 @@ fn processGroup(
                 } else |_| {}
             }
         } else {
+            if (use_local_shell and full_n_protein_res > 500) continue;
             if (lig_ptr != null and lig_ptr.?.is_polymer_ligand and exclude_mask != null) {
                 const keep = allocator.alloc(bool, s.residueCount()) catch continue;
                 defer allocator.free(keep);
