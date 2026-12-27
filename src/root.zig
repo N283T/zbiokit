@@ -41,6 +41,7 @@ pub const interface = @import("interface.zig");
 pub const qc = @import("qc.zig");
 pub const pocket_view = @import("pocket_view.zig");
 pub const pocket_profile = @import("pocket_profile.zig");
+pub const bind_catalog = @import("bind_catalog.zig");
 
 pub const prep = commons.prep;
 pub const bcif = commons.io.bcif;
@@ -72,6 +73,7 @@ test {
     _ = qc;
     _ = pocket_view;
     _ = pocket_profile;
+    _ = bind_catalog;
 }
 
 test "zsurf re-export computes 2-sphere SES" {

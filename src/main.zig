@@ -29,6 +29,7 @@ const usage =
     \\  rotamer    --input <file> [--chain C] [--outliers-only] [--json]
     \\  interface  --input <file> [--points 100] [--probe 1.4] [--with-h|--protonate] [--ph P] [--json]
     \\  qc         --input <file|dir> [--ref <file>] [--out <file>] [--format jsonl|csv|parquet] [--threads N] [--points 100] [--with-h|--protonate] [--ph P]
+    \\  catalog    <file.bcif[.gz]> | --batch <dir> | --manifest <file> [--out <events.jsonl>] [--diffs-out <diffs.jsonl>] [--errors-out <errors.jsonl>] [--threads N] [--cutoff 4.5] [--outer-cutoff 6.0] [--peptide-max-res 25] [--fail-fast]
     \\
     \\Delegated Commons Subcommands:
     \\  prep       --input <in.cif[.gz]> --out <out.cif[.gz]> [--assembly first|canonical|asym|<id>]
@@ -183,6 +184,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdInterface(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "qc")) {
         try cmdQc(allocator, io, sub, out);
+    } else if (std.mem.eql(u8, cmd, "catalog")) {
+        try cmdCatalog(allocator, io, sub, out, errw);
     } else if (std.mem.eql(u8, cmd, "prep")) {
         try cmdPrep(allocator, io, sub, out);
     } else if (std.mem.eql(u8, cmd, "bcif")) {
@@ -3095,4 +3098,163 @@ fn cmdIpsae(allocator: Allocator, io: std.Io, args: []const []const u8, out: *st
             });
         }
     }
+}
+
+fn cmdCatalog(
+    allocator: Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    out: *std.Io.Writer,
+    errw: *std.Io.Writer,
+) !void {
+    const bc = zbiokit.bind_catalog;
+    var input_file: ?[]const u8 = null;
+    var batch_dir: ?[]const u8 = null;
+    var manifest_file: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var diffs_path: ?[]const u8 = null;
+    var errors_path: ?[]const u8 = null;
+    var cfg: bc.CatalogConfig = .{};
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            try out.writeAll(
+                \\Usage:
+                \\  zbiokit catalog <file.bcif[.gz]> [options]
+                \\  zbiokit catalog --batch <dir> [options]
+                \\  zbiokit catalog --manifest <paths.txt> [options]
+                \\
+                \\Options:
+                \\  --input, -i <file>         Single canonical zprep .bcif[.gz] input
+                \\  --batch <dir>              Recursively scan all .bcif[.gz] files under <dir>
+                \\  --manifest <file>          Scan paths listed one per line in <file>
+                \\  --out, -o <events.jsonl>   Output JSONL file for binding events (default: stdout)
+                \\  --diffs-out <diffs.jsonl>  Optional JSONL file for multi-conformer diff events
+                \\  --errors-out <err.jsonl>   Optional JSONL file for failed entries
+                \\  --threads, -j <N>          Worker threads (0 = auto)
+                \\  --cutoff <f64>             Primary contact cutoff in Angstroms (default: 4.5)
+                \\  --outer-cutoff <f64>       Outer lining cutoff in Angstroms (default: 6.0)
+                \\  --peptide-max-res <N>      Max polymer residues classified as peptide ligand (default: 25)
+                \\  --fail-fast                Abort batch immediately on first file error
+                \\
+            );
+            return;
+        } else if (std.mem.eql(u8, a, "--input") or std.mem.eql(u8, a, "-i")) {
+            input_file = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--batch")) {
+            batch_dir = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--manifest")) {
+            manifest_file = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "-o")) {
+            out_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--diffs-out")) {
+            diffs_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--errors-out")) {
+            errors_path = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "-j")) {
+            cfg.threads = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--cutoff")) {
+            cfg.contact_cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, a, "--outer-cutoff")) {
+            cfg.outer_cutoff = try std.fmt.parseFloat(f64, try argVal(args, &i));
+        } else if (std.mem.eql(u8, a, "--peptide-max-res")) {
+            cfg.peptide_max_res = try std.fmt.parseInt(usize, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--fail-fast")) {
+            cfg.fail_fast = true;
+        } else if (input_file == null and batch_dir == null and manifest_file == null and !std.mem.startsWith(u8, a, "-")) {
+            input_file = a;
+        } else {
+            try errw.print("Unknown catalog option: {s}\n", .{a});
+            return error.InvalidArgument;
+        }
+    }
+
+    var out_file: ?std.Io.File = null;
+    defer if (out_file) |f| f.close(io);
+    var out_buf: [256 * 1024]u8 = undefined;
+    var out_fw: std.Io.File.Writer = undefined;
+    const ev_writer: *std.Io.Writer = if (out_path) |p| blk: {
+        out_file = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
+        out_fw = out_file.?.writerStreaming(io, &out_buf);
+        break :blk &out_fw.interface;
+    } else out;
+    defer if (out_file != null) {
+        out_fw.interface.flush() catch {};
+    };
+
+    var diff_file: ?std.Io.File = null;
+    defer if (diff_file) |f| f.close(io);
+    var diff_buf: [128 * 1024]u8 = undefined;
+    var diff_fw: std.Io.File.Writer = undefined;
+    const df_writer: ?*std.Io.Writer = if (diffs_path) |p| blk: {
+        diff_file = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
+        diff_fw = diff_file.?.writerStreaming(io, &diff_buf);
+        break :blk &diff_fw.interface;
+    } else null;
+    defer if (diff_file != null) {
+        diff_fw.interface.flush() catch {};
+    };
+
+    var err_file: ?std.Io.File = null;
+    defer if (err_file) |f| f.close(io);
+    var err_buf: [32 * 1024]u8 = undefined;
+    var err_fw: std.Io.File.Writer = undefined;
+    const er_writer: ?*std.Io.Writer = if (errors_path) |p| blk: {
+        err_file = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
+        err_fw = err_file.?.writerStreaming(io, &err_buf);
+        break :blk &err_fw.interface;
+    } else null;
+    defer if (err_file != null) {
+        err_fw.interface.flush() catch {};
+    };
+
+    if (batch_dir != null or manifest_file != null) {
+        const items = if (batch_dir) |d|
+            try bc.collectBcifFiles(allocator, io, d)
+        else
+            try bc.collectManifestFiles(allocator, io, manifest_file.?);
+        defer bc.freeInputFiles(allocator, items);
+
+        const stats = try bc.runBatch(allocator, io, items, cfg, ev_writer, df_writer, er_writer);
+        try errw.print("catalog: files={d} ok={d} failed={d} events={d} conformer_diff_events={d}\n", .{
+            stats.total_files,
+            stats.succeeded,
+            stats.failed,
+            stats.total_events,
+            stats.total_diff_events,
+        });
+        return;
+    }
+
+    const in_path = input_file orelse return error.MissingInput;
+    const st_file = std.Io.Dir.cwd().statFile(io, in_path, .{}) catch null;
+    if (st_file != null and st_file.?.kind == .directory) {
+        const items = try bc.collectBcifFiles(allocator, io, in_path);
+        defer bc.freeInputFiles(allocator, items);
+        const stats = try bc.runBatch(allocator, io, items, cfg, ev_writer, df_writer, er_writer);
+        try errw.print("catalog: files={d} ok={d} failed={d} events={d} conformer_diff_events={d}\n", .{
+            stats.total_files,
+            stats.succeeded,
+            stats.failed,
+            stats.total_events,
+            stats.total_diff_events,
+        });
+        return;
+    }
+
+    var ev_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer ev_buf.deinit();
+    var df_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer df_buf.deinit();
+
+    const stats = try bc.scanBcifFile(allocator, io, in_path, cfg, &ev_buf, if (df_writer != null) &df_buf else null);
+    try ev_writer.writeAll(ev_buf.written());
+    if (df_writer) |dw| try dw.writeAll(df_buf.written());
+    try errw.print("catalog: models={d} events={d} conformer_diff_events={d}\n", .{
+        stats.n_models,
+        stats.n_events,
+        stats.n_diff_events,
+    });
 }
