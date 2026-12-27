@@ -103,6 +103,8 @@ pub const Structure = struct {
     res_auth_seq_id: []i32 = &.{},
     /// mmCIF `label_asym_id` per residue (falls back to `auth_asym_id` for PDB).
     res_label_asym_id: []StrSlice = &.{},
+    /// mmCIF `label_entity_id` per residue (`""` when absent, e.g. PDB).
+    res_entity_id: []StrSlice = &.{},
     res_ins_code: []u8 = &.{},
     res_comp_id: []StrSlice = &.{},
     res_is_hetatm: []bool = &.{},
@@ -150,6 +152,7 @@ pub const Structure = struct {
         if (self.res_label_seq_id.len > 0) a.free(self.res_label_seq_id);
         if (self.res_auth_seq_id.len > 0) a.free(self.res_auth_seq_id);
         if (self.res_label_asym_id.len > 0) a.free(self.res_label_asym_id);
+        if (self.res_entity_id.len > 0) a.free(self.res_entity_id);
         if (self.res_ins_code.len > 0) a.free(self.res_ins_code);
         if (self.res_comp_id.len > 0) a.free(self.res_comp_id);
         if (self.res_is_hetatm.len > 0) a.free(self.res_is_hetatm);
@@ -212,6 +215,11 @@ pub const Structure = struct {
     pub inline fn resLabelChainId(self: *const Structure, r: usize) []const u8 {
         if (self.res_label_asym_id.len > r) return self.str(self.res_label_asym_id[r]);
         return self.resChainId(r);
+    }
+
+    pub inline fn resEntityId(self: *const Structure, r: usize) []const u8 {
+        if (self.res_entity_id.len > r) return self.str(self.res_entity_id[r]);
+        return "";
     }
 
     pub inline fn resLabelSeqId(self: *const Structure, r: usize) i32 {
@@ -350,6 +358,109 @@ pub const Structure = struct {
             coords[i] = .{ self.x[i], self.y[i], self.z[i] };
         }
         return coords;
+    }
+
+    /// Build a new `Structure` containing complete intact residues selected by `keep_res`.
+    pub fn sliceResidues(self: *const Structure, allocator: Allocator, keep_res: []const bool) !Structure {
+        var b = Builder{ .allocator = allocator };
+        defer b.deinit();
+
+        const copy_opts: ParseOptions = .{
+            .include_hetatm = true,
+            .skip_water = false,
+            .dedup_altloc = false,
+        };
+
+        const n_res = @min(self.residueCount(), keep_res.len);
+        for (0..n_res) |r| {
+            if (!keep_res[r]) continue;
+            const comp = self.resCompId(r);
+            const ch = self.resChainId(r);
+            const auth_ch = self.resAuthChainId(r);
+            const label_ch = self.resLabelChainId(r);
+            const ent = self.resEntityId(r);
+            const rseq = self.res_seq_id[r];
+            const lseq = self.resLabelSeqId(r);
+            const aseq = self.resAuthSeqId(r);
+            const ins = self.res_ins_code[r];
+            const is_het = self.res_is_hetatm[r];
+
+            var ai = self.res_atom_start[r];
+            while (ai < self.res_atom_end[r]) : (ai += 1) {
+                try b.addAtom(.{
+                    .x = self.x[ai],
+                    .y = self.y[ai],
+                    .z = self.z[ai],
+                    .occupancy = self.occupancy[ai],
+                    .bfactor = self.bfactor[ai],
+                    .serial = self.serial[ai],
+                    .atom_name = self.atomName(ai),
+                    .element = self.atomElement(ai),
+                    .comp_id = comp,
+                    .chain_id = ch,
+                    .auth_chain_id = auth_ch,
+                    .label_chain_id = label_ch,
+                    .entity_id = ent,
+                    .res_seq = rseq,
+                    .label_seq = lseq,
+                    .auth_seq = aseq,
+                    .ins_code = ins,
+                    .alt_loc = self.atom_alt_loc[ai],
+                    .is_hetatm = is_het,
+                }, copy_opts);
+            }
+        }
+
+        var out = try b.finish();
+        out.format = self.format;
+        out.source_name = try allocator.dupe(u8, self.source_name);
+        return out;
+    }
+
+    /// Build a complete-residue local-shell receptor `Structure` containing all non-water
+    /// polymer receptor residues (`!res_is_hetatm` and not marked in `exclude_res_mask`)
+    /// that have at least one heavy atom within `radius` Å of any atom in `ligand_coords`.
+    pub fn sliceLocalShell(
+        self: *const Structure,
+        allocator: Allocator,
+        ligand_coords: []const Vec3,
+        radius: f64,
+        exclude_res_mask: ?[]const bool,
+    ) !Structure {
+        const n_res = self.residueCount();
+        const keep_res = try allocator.alloc(bool, n_res);
+        defer allocator.free(keep_res);
+        @memset(keep_res, false);
+
+        const r2 = radius * radius;
+        if (ligand_coords.len > 0 and radius > 0.0) {
+            for (0..n_res) |r| {
+                if (self.res_is_hetatm[r]) continue;
+                if (isWater(self.resCompId(r))) continue;
+                if (exclude_res_mask) |mask| {
+                    if (r < mask.len and mask[r]) continue;
+                }
+                var hit = false;
+                var ai = self.res_atom_start[r];
+                outer: while (ai < self.res_atom_end[r]) : (ai += 1) {
+                    if (isHydrogenElement(self.atomElement(ai))) continue;
+                    const ax = self.x[ai];
+                    const ay = self.y[ai];
+                    const az = self.z[ai];
+                    for (ligand_coords) |lp| {
+                        const dx = ax - lp[0];
+                        const dy = ay - lp[1];
+                        const dz = az - lp[2];
+                        if (dx * dx + dy * dy + dz * dz <= r2) {
+                            hit = true;
+                            break :outer;
+                        }
+                    }
+                }
+                if (hit) keep_res[r] = true;
+            }
+        }
+        return self.sliceResidues(allocator, keep_res);
     }
 
     /// Serialize this structure to PDB text in memory (for passing to libraries that
@@ -548,6 +659,7 @@ const RawAtom = struct {
     chain_id: []const u8,
     auth_chain_id: []const u8,
     label_chain_id: []const u8,
+    entity_id: []const u8 = "",
     res_seq: i32,
     label_seq: i32,
     auth_seq: i32,
@@ -582,6 +694,7 @@ const Builder = struct {
     res_label_seq_id: std.ArrayList(i32) = .empty,
     res_auth_seq_id: std.ArrayList(i32) = .empty,
     res_label_asym_id: std.ArrayList(StrSlice) = .empty,
+    res_entity_id: std.ArrayList(StrSlice) = .empty,
     res_ins_code: std.ArrayList(u8) = .empty,
     res_comp_id: std.ArrayList(StrSlice) = .empty,
     res_is_hetatm: std.ArrayList(bool) = .empty,
@@ -635,6 +748,7 @@ const Builder = struct {
         self.res_label_seq_id.deinit(a);
         self.res_auth_seq_id.deinit(a);
         self.res_label_asym_id.deinit(a);
+        self.res_entity_id.deinit(a);
         self.res_ins_code.deinit(a);
         self.res_comp_id.deinit(a);
         self.res_is_hetatm.deinit(a);
@@ -703,6 +817,7 @@ const Builder = struct {
         const ch_s = try self.internSafe(atom.chain_id);
         const auth_ch_s = try self.internSafe(atom.auth_chain_id);
         const label_ch_s = try self.internSafe(atom.label_chain_id);
+        const ent_s = try self.internSafe(atom.entity_id);
         const comp_s = try self.internSafe(atom.comp_id);
         const name_s = try self.internSafe(atom.atom_name);
         const elem_str = if (atom.element.len > 0) atom.element else inferElement(atom.atom_name);
@@ -755,6 +870,7 @@ const Builder = struct {
             try self.res_label_seq_id.append(self.allocator, atom.label_seq);
             try self.res_auth_seq_id.append(self.allocator, atom.auth_seq);
             try self.res_label_asym_id.append(self.allocator, label_ch_s);
+            try self.res_entity_id.append(self.allocator, ent_s);
             try self.res_ins_code.append(self.allocator, atom.ins_code);
             try self.res_comp_id.append(self.allocator, comp_s);
             try self.res_is_hetatm.append(self.allocator, atom.is_hetatm);
@@ -848,6 +964,7 @@ const Builder = struct {
             .res_label_seq_id = try self.res_label_seq_id.toOwnedSlice(a),
             .res_auth_seq_id = try self.res_auth_seq_id.toOwnedSlice(a),
             .res_label_asym_id = try self.res_label_asym_id.toOwnedSlice(a),
+            .res_entity_id = try self.res_entity_id.toOwnedSlice(a),
             .res_ins_code = try self.res_ins_code.toOwnedSlice(a),
             .res_comp_id = try self.res_comp_id.toOwnedSlice(a),
             .res_is_hetatm = try self.res_is_hetatm.toOwnedSlice(a),
@@ -987,12 +1104,30 @@ fn parseMmcif(allocator: Allocator, data: []const u8, opts: ParseOptions) !Struc
         }
     }
 
+    // Map label_asym_id -> entity_id from _struct_asym if present.
+    var asym_to_entity: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer asym_to_entity.deinit(allocator);
+    if ((cif_parser.CategoryScanner.open(allocator, data, "struct_asym") catch null)) |sa_val| {
+        var sa = sa_val;
+        defer sa.deinit();
+        const c_id = sa.colIndex("id");
+        const c_ent = sa.colIndex("entity_id");
+        if (c_id != null and c_ent != null) {
+            while ((sa.nextRow() catch null)) |row| {
+                const aid = row.get(c_id.?) orelse continue;
+                const eid = row.get(c_ent.?) orelse continue;
+                try asym_to_entity.put(allocator, aid, eid);
+            }
+        }
+    }
+
     for (list.atoms) |at| {
         const alt_byte: u8 = if (at.alt_id != '.' and at.alt_id != '?') at.alt_id else 0;
         const ins_byte: u8 = if (at.ins_code != '.' and at.ins_code != '?') at.ins_code else 0;
         const auth_ch = if (at.auth_chain_id.len > 0) at.auth_chain_id else at.chain_id;
         const label_ch = if (at.chain_id.len > 0) at.chain_id else auth_ch;
         const chain_id = if (opts.prefer_auth) auth_ch else label_ch;
+        const ent_id = asym_to_entity.get(label_ch) orelse "";
         const label_seq: i32 = if (!at.is_hetatm and at.seq_id != 0) at.seq_id else Structure.null_seq_id;
         const auth_seq: i32 = at.auth_seq_id;
         const seq_id: i32 = if (opts.prefer_auth) (if (auth_seq != 0) auth_seq else at.seq_id) else at.seq_id;
@@ -1009,6 +1144,7 @@ fn parseMmcif(allocator: Allocator, data: []const u8, opts: ParseOptions) !Struc
             .chain_id = chain_id,
             .auth_chain_id = auth_ch,
             .label_chain_id = label_ch,
+            .entity_id = ent_id,
             .res_seq = seq_id,
             .label_seq = label_seq,
             .auth_seq = auth_seq,
@@ -1065,6 +1201,7 @@ fn parseBcif(allocator: Allocator, data: []const u8, opts: ParseOptions) !Struct
     const c_acomp = cat.column("auth_comp_id");
     const c_lasym = cat.column("label_asym_id");
     const c_aasym = cat.column("auth_asym_id");
+    const c_entity = cat.column("label_entity_id");
     const c_lseq = cat.column("label_seq_id");
     const c_aseq = cat.column("auth_seq_id");
     const c_ins = cat.column("pdbx_PDB_ins_code");
@@ -1128,6 +1265,7 @@ fn parseBcif(allocator: Allocator, data: []const u8, opts: ParseOptions) !Struct
             .chain_id = chain_id,
             .auth_chain_id = auth_chain_id,
             .label_chain_id = label_chain_id,
+            .entity_id = bcifStr(c_entity, row),
             .res_seq = seq_id,
             .label_seq = label_seq,
             .auth_seq = auth_seq,
