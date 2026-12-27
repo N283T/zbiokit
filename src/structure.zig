@@ -466,6 +466,18 @@ pub const Structure = struct {
     /// Serialize this structure to PDB text in memory (for passing to libraries that
     /// take PDB text without touching the filesystem, e.g., `zpropka` or `zhyd`).
     pub fn toPdbBytes(self: *const Structure, allocator: Allocator) ![]u8 {
+        return self.toPdbBytesWithChainMap(allocator, null);
+    }
+
+    /// Like `toPdbBytes`, optionally overriding the single-character PDB chain ID
+    /// per residue (`res_chain_char.len == self.residueCount()`) to prevent collisions
+    /// when multi-character mmCIF/BinaryCIF chain IDs (e.g. `AA`, `AB`, `A_2`) share
+    /// the same first byte.
+    pub fn toPdbBytesWithChainMap(
+        self: *const Structure,
+        allocator: Allocator,
+        res_chain_char: ?[]const u8,
+    ) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
@@ -480,7 +492,12 @@ pub const Structure = struct {
                 raw_name;
             const comp = self.resCompId(r);
             const ch = self.resAuthChainId(r);
-            const ch_byte: u8 = if (ch.len > 0) ch[0] else 'A';
+            const ch_byte: u8 = if (res_chain_char) |cm|
+                (if (r < cm.len) cm[r] else 'A')
+            else if (ch.len > 0)
+                ch[0]
+            else
+                'A';
             const res_seq: i32 = std.math.clamp(self.res_seq_id[r], -999, 9999);
             var res_seq_field: [4]u8 = undefined;
             if (res_seq >= 0) {
