@@ -57,12 +57,12 @@ const usage =
     \\             [--model <path.json>] [--point-threshold <f64>] [--top N] [--threads N]
     \\             [--format table|json|jsonl|csv] [--json|--jsonl] [--csv <path>] [--parquet <path>]
     \\             [--out-cif <path>] [--bcif <path>] [--export-vina <path>] [--export-boltz <path>] [--export-mvsj <path>]
-    \\  pocket-profile <structure> [--mode denovo|ligand|residues|both] [--cutoff 4.5] [--cutoff2 6.0]
+    \\  pocket-profile <structure> [--mode denovo|ligand|residues|both] [--cutoff 4.5] [--cutoff2 6.0] [--local-shell <A>]
     \\             [--method alpha_sphere|topofield|sasrank|castp|consensus] [--top N]
-    \\             [--ligand-file <cif|pdb|sdf>] [--ligand-chain <C> --ligand-resseq <N>]
+    \\             [--ligand-file <cif|pdb|sdf>] [--ligand-chain <C> --ligand-resseq <N>] [--ligand-asym <ID> [--ligand-comp <C>]] [--model <N>]
     \\             [--residues <A:42,A:45,...>] [--batch <manifest.jsonl>]
     \\             [--with-nma] [--with-gbsa] [--with-pka] [--with-surf] [--with-3di] [--3di-weights <dir>]
-    \\             [--with-sasrank|--no-sasrank] [--with-inflate] [--all-axes] [--threads N]
+    \\             [--with-sasrank|--no-sasrank] [--with-inflate] [--with-interaction] [--with-ligand] [--all-axes] [--threads N]
     \\             [--format json|jsonl|csv|parquet] [--json|--jsonl] [--out <path>] [--csv <path>] [--parquet <path>]
     \\             [--export-fgw-cloud <path.csv|.jsonl>] [--export-fgw-dir <dir>]
     \\  fixer      --input <file> --out <file> [--ph 7.0] [--no-hydrogens]
@@ -2557,6 +2557,9 @@ fn cmdPocketProfile(
     var ligand_file: ?[]const u8 = null;
     var ligand_chain: ?[]const u8 = null;
     var ligand_resseq: ?i32 = null;
+    var ligand_asym: ?[]const u8 = null;
+    var ligand_comp: ?[]const u8 = null;
+    var model_num: ?i32 = null;
     var residues_str: ?[]const u8 = null;
     var pocket_id_opt: ?[]const u8 = null;
     var pocket_class_opt: ?[]const u8 = null;
@@ -2582,23 +2585,27 @@ fn cmdPocketProfile(
                 \\  zbiokit pocket-profile <structure> [options]
                 \\  zbiokit pocket-profile --batch <manifest.jsonl> [options]
                 \\
-                \\Single-parse 7-axis multi-physics pocket profiling engine.
+                \\Single-parse 3-layer (Pocket / Interaction / Ligand) multi-physics pocket profiling engine.
                 \\
                 \\Target & Mode Options:
                 \\  --mode denovo|ligand|residues|both   Profiling mode (auto-inferred from inputs)
                 \\  --cutoff <A>                         Primary ligand lining cutoff (default: 4.5)
                 \\  --cutoff2 <A>                        Optional secondary lining cutoff (e.g. 6.0)
                 \\  --cutoffs <c1,c2>                    Dual ligand lining cutoffs (e.g. 4.5,6.0)
+                \\  --local-shell <A>                    Complete-residue local-shell radius (default: 0 = full;
+                \\                                       e.g. 25.0 runs local axes on 25 A shell + uncut-complex NMA)
                 \\  --ligand-file <cif|pdb|sdf>          External ligand coordinates file
-                \\  --ligand-chain <C> --ligand-resseq <N>  In-complex ligand selection
+                \\  --ligand-chain <C> --ligand-resseq <N>  In-complex ligand selection by chain + resseq
+                \\  --ligand-asym <ID> [--ligand-comp <C>]  In-complex ligand selection by label_asym_id (+ comp_id)
+                \\  --model <N>                          Select specific conformer model number (default: first)
                 \\  --residues <A:42,A:45,...>           Explicit lining residue specification
                 \\  --method <detector>                  De-novo detector (default: alpha_sphere)
                 \\  --top <N>                            Max de-novo pockets to profile (default: 5)
-                \\  --batch <manifest.jsonl>             LPT parallel batch profiling (Atlas schema)
+                \\  --batch <manifest.jsonl>             LPT parallel batch profiling (Atlas & catalog events.jsonl)
                 \\  --pocket-id <id> --pocket-class <c>  Metadata tags for single-structure runs
                 \\
-                \\Physics Axis Options:
-                \\  --with-nma                           Axis 5: ENM mechanics/PRS/MSF (raw + Z-score + rank)
+                \\Physics Axis & Layer Options:
+                \\  --with-nma                           Axis 5: ENM mechanics/PRS/MSF (raw + Z-score + rank; uncut)
                 \\  --with-gbsa                          Axis 4: OBC2 Born radii & polar desolvation strain
                 \\  --with-pka                           Axis 4: PROPKA 3.5.1 |ΔpKa| (requires -Dpropka=true)
                 \\  --with-surf                          Axis 3: zsurf SES convex/toroidal/reentrant fractions
@@ -2606,8 +2613,10 @@ fn cmdPocketProfile(
                 \\  --with-sasrank | --no-sasrank        Axis 6: SASRank ligand/cryptic scores (default: on)
                 \\  --sasrank-physics                    Enable 6 physics channels in SASRank features
                 \\  --with-inflate                       Axis 6: ProbeInflate LRT/rotamer-gate gain
+                \\  --with-interaction                   Layer 2: Complex BSA, non-covalent contacts, ternary PPI
+                \\  --with-ligand                        Layer 3: Bound ligand zchem descriptors & 3D shape (NPR)
                 \\  --no-topo | --no-tunnels             Disable Axis 2 discrete-flow / Voronoi tunnels
-                \\  --all-axes                           Enable all available biophysical axes
+                \\  --all-axes                           Enable all available pocket axes + interaction + ligand layers
                 \\  --device auto|metal|cuda|cpu         Compute device for zgbsa and znma
                 \\  --threads <N>                        Worker threads (bit-identical determinism)
                 \\
@@ -2656,6 +2665,14 @@ fn cmdPocketProfile(
             ligand_chain = try argVal(args, &i);
         } else if (std.mem.eql(u8, a, "--ligand-resseq")) {
             ligand_resseq = try std.fmt.parseInt(i32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--ligand-asym")) {
+            ligand_asym = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--ligand-comp")) {
+            ligand_comp = try argVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--model")) {
+            model_num = try std.fmt.parseInt(i32, try argVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--local-shell")) {
+            opts.local_shell_radius = try std.fmt.parseFloat(f64, try argVal(args, &i));
         } else if (std.mem.eql(u8, a, "--residues")) {
             residues_str = try argVal(args, &i);
         } else if (std.mem.eql(u8, a, "--pocket-id")) {
@@ -2684,6 +2701,10 @@ fn cmdPocketProfile(
             opts.with_sasrank = true;
         } else if (std.mem.eql(u8, a, "--with-inflate")) {
             opts.with_inflate = true;
+        } else if (std.mem.eql(u8, a, "--with-interaction")) {
+            opts.with_interaction = true;
+        } else if (std.mem.eql(u8, a, "--with-ligand")) {
+            opts.with_ligand = true;
         } else if (std.mem.eql(u8, a, "--no-topo")) {
             opts.with_topo = false;
             opts.with_tunnels = false;
@@ -2699,6 +2720,8 @@ fn cmdPocketProfile(
             opts.with_sasrank = true;
             opts.with_inflate = true;
             opts.with_3di = true;
+            opts.with_interaction = true;
+            opts.with_ligand = true;
             if (build_options.propka) opts.with_pka = true;
         } else if (std.mem.eql(u8, a, "--device")) {
             const v = try argVal(args, &i);
@@ -2772,7 +2795,7 @@ fn cmdPocketProfile(
         const in_path = input orelse return error.MissingInput;
 
         if (!mode_explicit) {
-            if (ligand_file != null or (ligand_chain != null and ligand_resseq != null)) {
+            if (ligand_file != null or ligand_asym != null or (ligand_chain != null and ligand_resseq != null)) {
                 opts.mode = .ligand;
             } else if (residues_str != null) {
                 opts.mode = .residues;
@@ -2781,15 +2804,21 @@ fn cmdPocketProfile(
             }
         }
 
-        var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{ .include_hetatm = true, .skip_water = true });
+        var s = try zbiokit.structure.parseFile(allocator, io, in_path, .{
+            .include_hetatm = true,
+            .skip_water = !opts.with_interaction,
+            .model_num = model_num,
+        });
         defer s.deinit();
 
-        var lig_coords: [][3]f64 = &.{};
-        defer if (lig_coords.len > 0) allocator.free(lig_coords);
+        var lig_data: ?pp.LigandData = null;
+        defer if (lig_data) |*ld| ld.deinit();
         if (ligand_file) |lf| {
-            lig_coords = try pp.loadLigandFile(allocator, io, lf);
+            lig_data = try pp.loadLigandDataFile(allocator, io, lf);
+        } else if (ligand_asym) |la| {
+            lig_data = try pp.extractLigandDataByAsym(allocator, &s, la, ligand_comp, null);
         } else if (ligand_chain != null and ligand_resseq != null) {
-            lig_coords = try pp.extractLigandFromStructure(allocator, &s, ligand_chain.?, ligand_resseq.?);
+            lig_data = try pp.extractLigandDataFromStructure(allocator, &s, ligand_chain.?, ligand_resseq.?);
         }
 
         var res_specs: []zpocket.describe.region.ResidueSpec = &.{};
@@ -2803,7 +2832,8 @@ fn cmdPocketProfile(
             .entry_id = stem,
             .pocket_id = pocket_id_opt orelse stem,
             .pocket_class = pocket_class_opt orelse "",
-            .ligand_coords = lig_coords,
+            .ligand_coords = if (lig_data) |*ld| ld.coords else &.{},
+            .ligand_data = if (lig_data) |*ld| ld else null,
             .residues = res_specs,
         }, opts, fgw_cloud_path);
     };
